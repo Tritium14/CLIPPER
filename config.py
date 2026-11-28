@@ -327,8 +327,14 @@ class ExportConfig:
     fps: int = 30
     audio_bitrate: str = "192k"
     pixel_format: str = "yuv420p"
+    audio_fade_in_seconds: float = 0.05  # tiny fade-in; removes the click at the start
+    audio_fade_out_seconds: float = 0.4  # fade-out so a clip ends instead of stopping dead (0 = off)
 
     def validate(self) -> None:
+        _require(
+            0 <= self.audio_fade_in_seconds <= 2 and 0 <= self.audio_fade_out_seconds <= 2,
+            "export audio fade values must be between 0 and 2 seconds.",
+        )
         _require(0 <= self.crf <= 51, "export.crf must be between 0 and 51.")
         _require(
             self.preset

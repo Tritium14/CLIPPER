@@ -12,6 +12,9 @@ Usage:
     python main.py --transcript "transcript.txt"
     python main.py --video "PATH_OR_URL" --transcript "transcript.txt" --detect --refine --select
     python main.py --video "PATH_OR_URL" --transcript "transcript.txt" --select --clips 3 --min-score 70
+    python main.py --video "PATH_OR_URL" --cut                 (cut the saved selection)
+    python main.py --video "PATH_OR_URL" --cut --rank 1        (cut only the best clip)
+    python main.py --video "PATH_OR_URL" --vertical            (cut + format 9:16, 1080x1920)
 """
 
 from __future__ import annotations
@@ -30,14 +33,18 @@ from input.input_errors import TranscriptError, VideoInputError
 from input.transcript_parser import load_transcript
 from input.video_source_resolver import resolve_video_source
 from logging_setup import setup_logging
+from analysis.clip_scorer import ScoredClip
 from optimization.refined_clip import RefinedClip
 from pipeline_steps import (
     load_saved_candidates,
     load_saved_refined,
+    load_saved_selection,
     run_ai_test,
+    run_cutting,
     run_detection,
     run_refinement,
     run_selection,
+    run_vertical,
 )
 
 logger = logging.getLogger("intelligent_shorts.main")
@@ -70,6 +77,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--clips", type=int, metavar="N", help="How many clips to select (overrides config).")
     parser.add_argument("--min-score", type=float, metavar="SCORE", help="Minimum clip score 0-100 (overrides config).")
+    parser.add_argument(
+        "--cut",
+        action="store_true",
+        help="Cut the selected clips from the video into the temp folder (needs --video; uses --select results or the saved file).",
+    )
+    parser.add_argument(
+        "--vertical",
+        action="store_true",
+        help="Cut the selected clips and format them as 9:16 vertical video (needs --video; uses --select results or the saved file).",
+    )
+    parser.add_argument("--rank", type=int, metavar="N", help="With --cut or --vertical: only the selected clip with this rank.")
     parser.add_argument("--verbose", action="store_true", help="Show DEBUG-level log messages on the console.")
     return parser
 
@@ -81,6 +99,27 @@ def _write_default_config(path: Path, force: bool) -> int:
     AppConfig().save(path)
     print(f"Default config written to: {path}")
     return 0
+
+
+def _cut_selection(
+    args: argparse.Namespace,
+    config: AppConfig,
+    resolved,
+    stem: str,
+    selected: Optional[List[ScoredClip]],
+) -> int:
+    """Run the cutting and/or vertical step, loading the saved selection if none was just made."""
+    if selected is None:
+        code, selected = load_saved_selection(config, stem)
+        if code != 0:
+            return code
+    result = 0
+    if args.cut:
+        result = run_cutting(config, selected, resolved.path, resolved.info, stem, rank=args.rank)
+    if args.vertical:
+        code = run_vertical(config, selected, resolved.path, resolved.info, stem, rank=args.rank)
+        result = result or code
+    return result
 
 
 def _run_pipeline(args: argparse.Namespace, config: AppConfig) -> int:
@@ -95,6 +134,8 @@ def _run_pipeline(args: argparse.Namespace, config: AppConfig) -> int:
         print(resolved.describe())
 
     if not args.transcript:
+        if args.cut or args.vertical:
+            return _cut_selection(args, config, resolved, resolved.path.stem, None)
         return 0
 
     duration = resolved.info.duration_seconds if resolved else None
@@ -114,6 +155,7 @@ def _run_pipeline(args: argparse.Namespace, config: AppConfig) -> int:
 
     candidates: List[ClipCandidate] = []
     refined: List[RefinedClip] = []
+    selected: Optional[List[ScoredClip]] = None
 
     if args.detect:
         code, candidates = run_detection(config, transcript, name, stem)
@@ -132,7 +174,11 @@ def _run_pipeline(args: argparse.Namespace, config: AppConfig) -> int:
             code, refined = load_saved_refined(config, stem)
             if code != 0:
                 return code
-        return run_selection(config, refined, name, stem)
+        code, selected = run_selection(config, refined, name, stem)
+        if code != 0:
+            return code
+    if args.cut or args.vertical:
+        return _cut_selection(args, config, resolved, stem, selected)
     return 0
 
 
@@ -142,6 +188,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     if (args.detect or args.refine or args.select) and not args.transcript:
         parser.error("--detect, --refine, and --select need --transcript.")
+    if (args.cut or args.vertical) and not args.video:
+        parser.error("--cut and --vertical need --video.")
+    if args.rank is not None and not (args.cut or args.vertical):
+        parser.error("--rank is only used with --cut or --vertical.")
     config_path = Path(args.config)
 
     if args.write_default_config:

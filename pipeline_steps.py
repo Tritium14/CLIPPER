@@ -8,26 +8,31 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from analysis.analysis_errors import CandidateStoreError, HighlightDetectionError, LLMError
 from analysis.candidate_report import format_candidate_table
 from analysis.candidate_store import candidate_file_path, load_candidates, save_candidates
 from analysis.clip_models import ClipCandidate
-from analysis.clip_scorer import score_clips
+from analysis.clip_scorer import ScoredClip, score_clips
 from analysis.clip_selector import select_clips
 from analysis.highlight_detector import detect_highlights
 from analysis.llm_client import LLMClient
 from analysis.selection_report import format_overlap_decisions, format_ranking
-from analysis.selection_store import save_selection, selection_file_path
+from analysis.selection_store import load_selection, save_selection, selection_file_path
 from config import AppConfig
 from input.transcript_models import Transcript
+from input.video_probe import VideoInfo
 from optimization.boundary_report import format_refined_table, format_rejected
 from optimization.clip_boundary_optimizer import optimize_boundaries
 from optimization.optimization_errors import RefinedClipStoreError
 from optimization.overlap_optimizer import resolve_overlaps
 from optimization.refined_clip import RefinedClip
 from optimization.refined_clip_store import load_refined_clips, refined_file_path, save_refined_clips
+from processing.processing_errors import VideoCutError
+from processing.progress_display import RenderProgress
+from processing.vertical_cropper import render_vertical_clip
+from processing.video_cutter import CutResult, cut_clip, cut_filename
 
 logger = logging.getLogger("intelligent_shorts.pipeline")
 
@@ -139,11 +144,17 @@ def load_saved_refined(config: AppConfig, stem: str) -> Tuple[int, List[RefinedC
     return 0, clips
 
 
-def run_selection(config: AppConfig, refined: List[RefinedClip], source_name: str, stem: str) -> int:
-    """Score clips, resolve overlaps, select the best, print, and save."""
+def run_selection(
+    config: AppConfig, refined: List[RefinedClip], source_name: str, stem: str
+) -> Tuple[int, List[ScoredClip]]:
+    """Score clips, resolve overlaps, select the best, print, and save.
+
+    Returns (exit code, selected clips). Since Stage 7 this returns the selection
+    as well as the exit code, so a following --cut can use it directly.
+    """
     if not refined:
         print("\nNo clips to select.")
-        return 0
+        return 0, []
 
     scored = score_clips(refined, config.scoring_weights)
     overlap = resolve_overlaps(scored, config)
@@ -159,7 +170,7 @@ def run_selection(config: AppConfig, refined: List[RefinedClip], source_name: st
         print(format_overlap_decisions(overlap.decisions))
     if not result.selected:
         print("\nNo clip reached the minimum score. Lower it with --min-score.")
-        return 0
+        return 0, []
 
     print()
     print(format_ranking(result.selected))
@@ -168,6 +179,121 @@ def run_selection(config: AppConfig, refined: List[RefinedClip], source_name: st
         save_selection(path, result.selected, source_name)
     except CandidateStoreError as exc:
         logger.error("%s", exc)
-        return 6
+        return 6, result.selected
     print(f"\nSaved {len(result.selected)} selected clip(s) to: {path}")
-    return 0
+    return 0, result.selected
+
+
+def load_saved_selection(config: AppConfig, stem: str) -> Tuple[int, List[ScoredClip]]:
+    """Load the clips saved by an earlier --select run."""
+    path = selection_file_path(config.paths.data_dir_path, stem)
+    try:
+        selected, _ = load_selection(path)
+    except CandidateStoreError as exc:
+        logger.error("%s Run with --select first.", exc)
+        return 6, []
+    print(f"\nLoaded {len(selected)} selected clip(s) from {path}")
+    return 0, selected
+
+
+RenderFunction = Callable[[ScoredClip, Path, RenderProgress], CutResult]
+
+
+def _render_selected(
+    config: AppConfig,
+    selected: List[ScoredClip],
+    stem: str,
+    rank: Optional[int],
+    out_dir: Path,
+    heading: str,
+    tag: str,
+    render: RenderFunction,
+) -> int:
+    """Render each selected clip (or only the one with the given rank) with an ETA line.
+
+    A clip that fails is reported and skipped; the others are still rendered. Returns
+    0 if every requested clip was rendered, 7 if none could be requested or any failed.
+    """
+    if rank is not None:
+        selected = [item for item in selected if item.rank == rank]
+        if not selected:
+            logger.error("No selected clip has rank %d.", rank)
+            return 7
+    if not selected:
+        print(f"\nNo clips to {heading}.")
+        return 0
+
+    results: List[Tuple[ScoredClip, CutResult]] = []
+    failures: List[Tuple[ScoredClip, str]] = []
+    total = len(selected)
+    print(f"\n{heading.capitalize()}: {total} clip(s) into {out_dir}")
+    for position, item in enumerate(selected, start=1):
+        clip = item.clip
+        name = cut_filename(stem, item.rank, clip.start, clip.end, config.export.container, tag=tag)
+        print(f"  [{position}/{total}] rank {item.rank}: {clip.start:.1f}-{clip.end:.1f}s -> {name}")
+        bar = RenderProgress(f"rank {item.rank}")
+        try:
+            results.append((item, render(item, out_dir / name, bar)))
+            bar.finish(True)
+        except (VideoCutError, ValueError) as exc:  # DurationError is a ValueError
+            bar.finish(False)
+            logger.error("Rank %d failed: %s", item.rank, exc)
+            failures.append((item, str(exc)))
+
+    print()
+    for item, result in results:
+        audio = "audio ok" if result.has_audio else "no audio"
+        size = f"{result.width}x{result.height}, " if result.width else ""
+        print(
+            f"  done  rank {item.rank}: {result.actual_duration:.1f}s ({size}{audio}, "
+            f"{result.size_bytes / 1_048_576:.1f} MB) {result.path}"
+        )
+    for item, message in failures:
+        print(f"  FAILED rank {item.rank}: {message.splitlines()[0]}")
+    print(f"\nFinished {len(results)} of {total} clip(s).")
+    return 0 if not failures else 7
+
+
+def run_cutting(
+    config: AppConfig,
+    selected: List[ScoredClip],
+    video_path: Path,
+    video_info: VideoInfo,
+    stem: str,
+    rank: Optional[int] = None,
+) -> int:
+    """Stage 7: cut the selected clips (original frame size) into temp/cuts."""
+
+    def render(item: ScoredClip, out_path: Path, bar: RenderProgress) -> CutResult:
+        return cut_clip(
+            video_path, item.clip.start, item.clip.end, out_path, config,
+            source_info=video_info, progress=bar,
+        )
+
+    return _render_selected(
+        config, selected, stem, rank, config.paths.temp_dir_path / "cuts", "cut", "", render
+    )
+
+
+def run_vertical(
+    config: AppConfig,
+    selected: List[ScoredClip],
+    video_path: Path,
+    video_info: VideoInfo,
+    stem: str,
+    rank: Optional[int] = None,
+) -> int:
+    """Stage 8: cut and format the selected clips as 9:16 vertical video into temp/vertical.
+
+    The clip is cut from the original video and formatted in a single encode.
+    """
+
+    def render(item: ScoredClip, out_path: Path, bar: RenderProgress) -> CutResult:
+        return render_vertical_clip(
+            video_path, item.clip.start, item.clip.end, out_path, config,
+            source_info=video_info, progress=bar,
+        )
+
+    return _render_selected(
+        config, selected, stem, rank, config.paths.temp_dir_path / "vertical", "format as vertical", "9x16", render
+    )
