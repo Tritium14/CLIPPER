@@ -1,0 +1,182 @@
+"""Application entry point.
+
+Parses command-line arguments and runs the pipeline steps in order. The work
+itself is done by pipeline_steps.py and the modules it calls.
+
+Usage:
+    python main.py --write-default-config
+    python main.py --check
+    python main.py --show-config
+    python main.py --test-ai
+    python main.py --video "PATH_OR_URL"
+    python main.py --transcript "transcript.txt"
+    python main.py --video "PATH_OR_URL" --transcript "transcript.txt" --detect --refine --select
+    python main.py --video "PATH_OR_URL" --transcript "transcript.txt" --select --clips 3 --min-score 70
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from pathlib import Path
+from typing import List, Optional
+
+from analysis.clip_models import ClipCandidate
+from config import AppConfig, ConfigError, load_config
+from dependency_checker import all_required_ok, format_report, run_all_checks
+from input.input_errors import TranscriptError, VideoInputError
+from input.transcript_parser import load_transcript
+from input.video_source_resolver import resolve_video_source
+from logging_setup import setup_logging
+from optimization.refined_clip import RefinedClip
+from pipeline_steps import (
+    load_saved_candidates,
+    load_saved_refined,
+    run_ai_test,
+    run_detection,
+    run_refinement,
+    run_selection,
+)
+
+logger = logging.getLogger("intelligent_shorts.main")
+
+DEFAULT_CONFIG_PATH = "config.json"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Create the command-line argument parser."""
+    parser = argparse.ArgumentParser(prog="intelligent_shorts", description="AI-powered YouTube to Shorts converter.")
+    parser.add_argument("--config", default=DEFAULT_CONFIG_PATH, help=f"Config file (default: {DEFAULT_CONFIG_PATH}).")
+    parser.add_argument("--write-default-config", action="store_true", help="Write a default config file and exit.")
+    parser.add_argument("--force", action="store_true", help="Allow --write-default-config to overwrite a file.")
+    parser.add_argument("--check", action="store_true", help="Check packages, FFmpeg, and the AI provider setup.")
+    parser.add_argument("--test-ai", action="store_true", help="Send a tiny test request to the AI provider.")
+    parser.add_argument("--show-config", action="store_true", help="Print the effective configuration (no API keys).")
+    parser.add_argument("--video", metavar="PATH_OR_URL", help="Load a local video or download a video URL.")
+    parser.add_argument("--transcript", metavar="PATH", help="Parse a transcript file (SRT, VTT, or timestamped text).")
+    parser.add_argument("--detect", action="store_true", help="Ask the AI for highlight candidates (needs --transcript).")
+    parser.add_argument(
+        "--refine",
+        action="store_true",
+        help="Snap candidates to sentence boundaries and enforce durations (uses --detect results or the saved file).",
+    )
+    parser.add_argument("--candidates", metavar="PATH", help="Candidates file to use with --refine.")
+    parser.add_argument(
+        "--select",
+        action="store_true",
+        help="Score clips, remove overlaps, and pick the best (uses --refine results or the saved file).",
+    )
+    parser.add_argument("--clips", type=int, metavar="N", help="How many clips to select (overrides config).")
+    parser.add_argument("--min-score", type=float, metavar="SCORE", help="Minimum clip score 0-100 (overrides config).")
+    parser.add_argument("--verbose", action="store_true", help="Show DEBUG-level log messages on the console.")
+    return parser
+
+
+def _write_default_config(path: Path, force: bool) -> int:
+    if path.exists() and not force:
+        print(f"Config file already exists: {path}\nUse --force to overwrite it.")
+        return 1
+    AppConfig().save(path)
+    print(f"Default config written to: {path}")
+    return 0
+
+
+def _run_pipeline(args: argparse.Namespace, config: AppConfig) -> int:
+    """Load the inputs, then run the requested pipeline steps in order."""
+    resolved = None
+    if args.video:
+        try:
+            resolved = resolve_video_source(args.video, config)
+        except VideoInputError as exc:
+            logger.error("%s", exc)
+            return 3
+        print(resolved.describe())
+
+    if not args.transcript:
+        return 0
+
+    duration = resolved.info.duration_seconds if resolved else None
+    try:
+        transcript = load_transcript(args.transcript, video_duration=duration)
+    except TranscriptError as exc:
+        logger.error("%s", exc)
+        return 4
+    if resolved:
+        print()
+    print(transcript.summary())
+
+    stem = resolved.path.stem if resolved else (
+        transcript.source_path.stem if transcript.source_path else "transcript"
+    )
+    name = resolved.source_name if resolved else stem
+
+    candidates: List[ClipCandidate] = []
+    refined: List[RefinedClip] = []
+
+    if args.detect:
+        code, candidates = run_detection(config, transcript, name, stem)
+        if code != 0:
+            return code
+    if args.refine:
+        if not args.detect:
+            code, candidates = load_saved_candidates(args.candidates, config, stem)
+            if code != 0:
+                return code
+        code, refined = run_refinement(config, transcript, candidates, name, stem)
+        if code != 0:
+            return code
+    if args.select:
+        if not args.refine:
+            code, refined = load_saved_refined(config, stem)
+            if code != 0:
+                return code
+        return run_selection(config, refined, name, stem)
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """Run the application. Returns a process exit code."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if (args.detect or args.refine or args.select) and not args.transcript:
+        parser.error("--detect, --refine, and --select need --transcript.")
+    config_path = Path(args.config)
+
+    if args.write_default_config:
+        return _write_default_config(config_path, args.force)
+
+    try:
+        config = load_config(config_path if config_path.exists() else None)
+        if args.clips is not None:
+            config.selection.num_clips = args.clips
+        if args.min_score is not None:
+            config.selection.min_score = args.min_score
+        config.validate()
+    except ConfigError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 2
+
+    config.paths.ensure_directories()
+    setup_logging(log_dir=config.paths.log_dir_path, level=logging.DEBUG if args.verbose else logging.INFO)
+    logger.debug("Loaded configuration from %s", config_path if config_path.exists() else "defaults")
+
+    if args.show_config:
+        print(json.dumps(config.to_dict(), indent=2))
+        return 0
+    if args.check:
+        results = run_all_checks(config)
+        print(format_report(results))
+        return 0 if all_required_ok(results) else 1
+    if args.test_ai:
+        return run_ai_test(config)
+    if args.video or args.transcript:
+        return _run_pipeline(args, config)
+
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

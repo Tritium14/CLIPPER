@@ -196,6 +196,7 @@ class SelectionConfig:
     min_score: float = 60.0  # 0-100 scale
     overlap_threshold: float = 0.5  # fraction of the shorter clip that may overlap
     allow_merge: bool = True
+    merge_score_margin: float = 10.0  # two overlapping clips may merge if their scores differ by at most this
 
     def validate(self) -> None:
         _require(self.num_clips >= 1, "selection.num_clips must be at least 1.")
@@ -203,6 +204,10 @@ class SelectionConfig:
         _require(
             0.0 <= self.overlap_threshold <= 1.0,
             "selection.overlap_threshold must be between 0 and 1.",
+        )
+        _require(
+            0.0 <= self.merge_score_margin <= 100.0,
+            "selection.merge_score_margin must be between 0 and 100.",
         )
 
 
@@ -362,6 +367,33 @@ class DownloadConfig:
         _require(bool(self.cache_dir.strip()), "downloads.cache_dir cannot be empty.")
 
 @dataclass
+class BoundaryConfig:
+    """Settings for snapping clips to natural start and end points."""
+
+    pause_threshold_seconds: float = 0.7  # a gap this long counts as a boundary (unpunctuated text)
+    max_backtrack_seconds: float = 15.0  # how far back to look for a sentence start
+    max_forward_start_seconds: float = 5.0  # how far forward to look if none is found behind
+    max_extend_seconds: float = 20.0  # how far past the AI's end to look for a sentence end
+    lead_in_padding_seconds: float = 0.2  # breathing room before the first word
+    tail_padding_seconds: float = 0.4  # breathing room after the last word
+    min_retained_fraction: float = 0.5  # a shortened clip must keep at least this much
+    trim_filler: bool = True  # drop leading/trailing filler such as "um, yeah."
+
+    def validate(self) -> None:
+        _require(self.pause_threshold_seconds >= 0, "boundaries.pause_threshold_seconds cannot be negative.")
+        _require(0 <= self.max_backtrack_seconds <= 60, "boundaries.max_backtrack_seconds must be 0-60.")
+        _require(0 <= self.max_forward_start_seconds <= 30, "boundaries.max_forward_start_seconds must be 0-30.")
+        _require(0 <= self.max_extend_seconds <= 60, "boundaries.max_extend_seconds must be 0-60.")
+        _require(
+            0 <= self.lead_in_padding_seconds <= 2 and 0 <= self.tail_padding_seconds <= 2,
+            "boundaries padding values must be between 0 and 2 seconds.",
+        )
+        _require(
+            0.1 <= self.min_retained_fraction <= 1.0,
+            "boundaries.min_retained_fraction must be between 0.1 and 1.0.",
+        )
+
+@dataclass
 class PathConfig:
     """Where files are read from and written to."""
 
@@ -440,6 +472,7 @@ class AppConfig:
     subtitles: SubtitleConfig = field(default_factory=SubtitleConfig)
     export: ExportConfig = field(default_factory=ExportConfig)
     downloads: DownloadConfig = field(default_factory=DownloadConfig)
+    boundaries: BoundaryConfig = field(default_factory=BoundaryConfig)
     paths: PathConfig = field(default_factory=PathConfig)
 
     def validate(self) -> None:
@@ -453,6 +486,7 @@ class AppConfig:
             self.subtitles,
             self.export,
             self.downloads,
+            self.boundaries,
             self.paths,
         ):
             section.validate()
@@ -490,6 +524,7 @@ class AppConfig:
             subtitles=_build_section(SubtitleConfig, data.get("subtitles"), "subtitles"),
             export=_build_section(ExportConfig, data.get("export"), "export"),
             downloads=_build_section(DownloadConfig, data.get("downloads"), "downloads"),
+            boundaries=_build_section(BoundaryConfig, data.get("boundaries"), "boundaries"),
             paths=_build_section(PathConfig, data.get("paths"), "paths"),
         )
 
