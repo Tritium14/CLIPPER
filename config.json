@@ -1,12 +1,20 @@
 {
   "ai": {
-  "provider": "openrouter",
-  "model": "nvidia/nemotron-3-ultra-550b-a55b:free",
-  "fallback_models": ["openrouter/free"],
-  "chunk_max_chars": 40000,
-  "chunk_overlap_chars": 3000,
-  "max_output_tokens": 8000,
-  "min_seconds_between_requests": 3.0
+    "provider": "ollama",
+    "model": "",
+    "base_url": "",
+    "api_key_env": "",
+    "temperature": 0.2,
+    "request_timeout_seconds": 300.0,
+    "max_retries": 3,
+    "retry_backoff_seconds": 2.0,
+    "chunk_max_chars": 12000,
+    "chunk_overlap_chars": 1500,
+    "request_json_mode": false,
+    "max_output_tokens": 8000,
+    "candidates_per_chunk": 5,
+    "min_seconds_between_requests": 3.0,
+    "fallback_models": []
   },
   "durations": {
     "min_seconds": 20.0,
@@ -17,7 +25,8 @@
     "num_clips": 5,
     "min_score": 60.0,
     "overlap_threshold": 0.5,
-    "allow_merge": true
+    "allow_merge": true,
+    "merge_score_margin": 10.0
   },
   "scoring_weights": {
     "interestingness": 0.3,
@@ -59,7 +68,28 @@
     "preset": "medium",
     "fps": 30,
     "audio_bitrate": "192k",
-    "pixel_format": "yuv420p"
+    "pixel_format": "yuv420p",
+    "audio_fade_in_seconds": 0.05,
+    "audio_fade_out_seconds": 0.4
+  },
+  "downloads": {
+    "max_height": 1080,
+    "merge_format": "mp4",
+    "retries": 3,
+    "socket_timeout_seconds": 30.0,
+    "cookies_file": "",
+    "cache_dir": "source_videos",
+    "reuse_existing": true
+  },
+  "boundaries": {
+    "pause_threshold_seconds": 0.7,
+    "max_backtrack_seconds": 15.0,
+    "max_forward_start_seconds": 5.0,
+    "max_extend_seconds": 20.0,
+    "lead_in_padding_seconds": 0.2,
+    "tail_padding_seconds": 0.4,
+    "min_retained_fraction": 0.5,
+    "trim_filler": true
   },
   "paths": {
     "output_dir": "output_clips",
