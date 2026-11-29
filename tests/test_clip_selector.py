@@ -81,7 +81,7 @@ def test_store_errors(tmp_path):
 
 
 def test_file_path(tmp_path):
-    assert selection_file_path(tmp_path, "youtube_abc") == tmp_path / "candidates" / "youtube_abc_selected.json"
+    assert selection_file_path(tmp_path, "dQw4w9WgXcQ") == tmp_path / "candidates" / "dQw4w9WgXcQ" / "selected.json"
 
 
 def test_reports():

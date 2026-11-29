@@ -9,15 +9,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 from analysis.analysis_errors import CandidateStoreError
-from analysis.candidate_store import safe_name
 from analysis.clip_scorer import ScoredClip
 
 logger = logging.getLogger(__name__)
 
 
-def selection_file_path(data_dir: Path, name: str) -> Path:
-    """<data_dir>/candidates/<name>_selected.json"""
-    return Path(data_dir) / "candidates" / f"{safe_name(name)}_selected.json"
+def selection_file_path(data_dir: Path, source_folder: str) -> Path:
+    """<data_dir>/candidates/<source_folder>/selected.json"""
+    return Path(data_dir) / "candidates" / source_folder / "selected.json"
 
 
 def save_selection(path: Path, selected: List[ScoredClip], source_name: str = "") -> None:

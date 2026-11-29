@@ -52,14 +52,78 @@ def test_empty_input_rejected():
         resolver.resolve_video_source("  ", AppConfig())
 
 
+def _config(tmp_path):
+    config = AppConfig()
+    config.paths.data_dir = str(tmp_path / "data")
+    return config
+
+
 def test_local_path_resolves(tmp_path, monkeypatch):
     path = tmp_path / "talk.mp4"
     monkeypatch.setattr(resolver, "load_local_video", lambda text: _info(Path(text)))
-    resolved = resolver.resolve_video_source(str(path), AppConfig())
+    resolved = resolver.resolve_video_source(str(path), _config(tmp_path))
     assert not resolved.is_remote
     assert resolved.source_name == "talk.mp4"
     assert resolved.source_url == ""
+    assert resolved.video_id == ""
+    assert resolved.folder == "1"  # not a YouTube video: first sequential number
     assert "talk.mp4" in resolved.describe()
+
+
+def test_local_videos_get_sequential_folders_and_keep_them(tmp_path, monkeypatch):
+    sizes = {"a.mp4": 10, "b.mp4": 20}
+
+    def fake_load(text):
+        info = _info(Path(text))
+        return VideoInfo(**{**info.__dict__, "size_bytes": sizes[Path(text).name]})
+
+    monkeypatch.setattr(resolver, "load_local_video", fake_load)
+    config = _config(tmp_path)
+    first = resolver.resolve_video_source(str(tmp_path / "a.mp4"), config)
+    second = resolver.resolve_video_source(str(tmp_path / "b.mp4"), config)
+    again = resolver.resolve_video_source(str(tmp_path / "elsewhere" / "a.mp4"), config)
+    assert (first.folder, second.folder, again.folder) == ("1", "2", "1")
+
+
+def test_url_download_goes_into_a_folder_named_by_the_youtube_id(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_download(url, cache_dir, settings, progress_callback=None, force_redownload=False):
+        seen["cache_dir"] = cache_dir
+        return DownloadResult(
+            path=tmp_path / "v.mp4", title="T", video_id="dQw4w9WgXcQ",
+            source_url=url, platform="youtube", from_cache=False,
+        )
+
+    monkeypatch.setattr(resolver, "download_video", fake_download)
+    monkeypatch.setattr(resolver, "probe_video", _info)
+    config = _config(tmp_path)
+    resolved = resolver.resolve_video_source("youtu.be/dQw4w9WgXcQ", config)
+    assert resolved.folder == "dQw4w9WgXcQ" and resolved.video_id == "dQw4w9WgXcQ"
+    assert seen["cache_dir"] == tmp_path / "data" / "source_videos" / "dQw4w9WgXcQ"
+    assert not (tmp_path / "data" / "source_registry.json").exists()  # YouTube videos need no number
+
+
+def test_earlier_flat_download_is_moved_into_the_video_folder(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    flat = tmp_path / "data" / "source_videos"
+    flat.mkdir(parents=True)
+    (flat / "youtube_dQw4w9WgXcQ.mp4").write_bytes(b"video")
+    (flat / "youtube_dQw4w9WgXcQ.meta.json").write_text("{}", encoding="utf-8")
+    seen = {}
+
+    def fake_download(url, cache_dir, settings, progress_callback=None, force_redownload=False):
+        seen["files"] = sorted(p.name for p in cache_dir.iterdir())
+        return DownloadResult(
+            path=cache_dir / "youtube_dQw4w9WgXcQ.mp4", title="T", video_id="dQw4w9WgXcQ",
+            source_url=url, platform="youtube", from_cache=True,
+        )
+
+    monkeypatch.setattr(resolver, "download_video", fake_download)
+    monkeypatch.setattr(resolver, "probe_video", _info)
+    resolver.resolve_video_source("youtu.be/dQw4w9WgXcQ", config)
+    assert seen["files"] == ["youtube_dQw4w9WgXcQ.meta.json", "youtube_dQw4w9WgXcQ.mp4"]
+    assert not (flat / "youtube_dQw4w9WgXcQ.mp4").exists()
 
 
 def test_url_resolves_via_downloader(tmp_path, monkeypatch):

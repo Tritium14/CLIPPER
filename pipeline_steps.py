@@ -30,7 +30,9 @@ from optimization.overlap_optimizer import resolve_overlaps
 from optimization.refined_clip import RefinedClip
 from optimization.refined_clip_store import load_refined_clips, refined_file_path, save_refined_clips
 from processing.processing_errors import VideoCutError
+from processing.output_layout import render_dir
 from processing.progress_display import RenderProgress
+from processing.subtitle_renderer import create_subtitle_file
 from processing.vertical_cropper import render_vertical_clip
 from processing.video_cutter import CutResult, cut_clip, cut_filename
 
@@ -51,7 +53,7 @@ def run_ai_test(config: AppConfig) -> int:
 
 
 def run_detection(
-    config: AppConfig, transcript: Transcript, source_name: str, stem: str
+    config: AppConfig, transcript: Transcript, source_name: str, folder: str
 ) -> Tuple[int, List[ClipCandidate]]:
     """Find highlight candidates with the AI, print them, and save them."""
     try:
@@ -71,7 +73,7 @@ def run_detection(
         return 0, []
 
     print(format_candidate_table(result.candidates))
-    path = candidate_file_path(config.paths.data_dir_path, stem)
+    path = candidate_file_path(config.paths.data_dir_path, folder)
     try:
         save_candidates(path, result.candidates, source_name)
     except CandidateStoreError as exc:
@@ -82,11 +84,11 @@ def run_detection(
 
 
 def load_saved_candidates(
-    override: Optional[str], config: AppConfig, stem: str
+    override: Optional[str], config: AppConfig, folder: str
 ) -> Tuple[int, List[ClipCandidate]]:
     """Load candidates saved by an earlier detection run."""
     path = Path(override.strip().strip('"')) if override else candidate_file_path(
-        config.paths.data_dir_path, stem
+        config.paths.data_dir_path, folder
     )
     try:
         candidates, _ = load_candidates(path)
@@ -102,7 +104,7 @@ def run_refinement(
     transcript: Transcript,
     candidates: List[ClipCandidate],
     source_name: str,
-    stem: str,
+    folder: str,
 ) -> Tuple[int, List[RefinedClip]]:
     """Snap candidates to sentence boundaries, enforce durations, print, and save."""
     if not candidates:
@@ -122,7 +124,7 @@ def run_refinement(
     if not result.clips:
         return 0, []
 
-    path = refined_file_path(config.paths.data_dir_path, stem)
+    path = refined_file_path(config.paths.data_dir_path, folder)
     try:
         save_refined_clips(path, result.clips, source_name)
     except RefinedClipStoreError as exc:
@@ -132,9 +134,9 @@ def run_refinement(
     return 0, result.clips
 
 
-def load_saved_refined(config: AppConfig, stem: str) -> Tuple[int, List[RefinedClip]]:
+def load_saved_refined(config: AppConfig, folder: str) -> Tuple[int, List[RefinedClip]]:
     """Load refined clips saved by an earlier --refine run."""
-    path = refined_file_path(config.paths.data_dir_path, stem)
+    path = refined_file_path(config.paths.data_dir_path, folder)
     try:
         clips, _ = load_refined_clips(path)
     except RefinedClipStoreError as exc:
@@ -145,7 +147,7 @@ def load_saved_refined(config: AppConfig, stem: str) -> Tuple[int, List[RefinedC
 
 
 def run_selection(
-    config: AppConfig, refined: List[RefinedClip], source_name: str, stem: str
+    config: AppConfig, refined: List[RefinedClip], source_name: str, folder: str
 ) -> Tuple[int, List[ScoredClip]]:
     """Score clips, resolve overlaps, select the best, print, and save.
 
@@ -174,7 +176,7 @@ def run_selection(
 
     print()
     print(format_ranking(result.selected))
-    path = selection_file_path(config.paths.data_dir_path, stem)
+    path = selection_file_path(config.paths.data_dir_path, folder)
     try:
         save_selection(path, result.selected, source_name)
     except CandidateStoreError as exc:
@@ -184,9 +186,9 @@ def run_selection(
     return 0, result.selected
 
 
-def load_saved_selection(config: AppConfig, stem: str) -> Tuple[int, List[ScoredClip]]:
+def load_saved_selection(config: AppConfig, folder: str) -> Tuple[int, List[ScoredClip]]:
     """Load the clips saved by an earlier --select run."""
-    path = selection_file_path(config.paths.data_dir_path, stem)
+    path = selection_file_path(config.paths.data_dir_path, folder)
     try:
         selected, _ = load_selection(path)
     except CandidateStoreError as exc:
@@ -202,7 +204,7 @@ RenderFunction = Callable[[ScoredClip, Path, RenderProgress], CutResult]
 def _render_selected(
     config: AppConfig,
     selected: List[ScoredClip],
-    stem: str,
+    folder: str,
     rank: Optional[int],
     out_dir: Path,
     heading: str,
@@ -229,7 +231,7 @@ def _render_selected(
     print(f"\n{heading.capitalize()}: {total} clip(s) into {out_dir}")
     for position, item in enumerate(selected, start=1):
         clip = item.clip
-        name = cut_filename(stem, item.rank, clip.start, clip.end, config.export.container, tag=tag)
+        name = cut_filename("", item.rank, clip.start, clip.end, config.export.container, tag=tag)
         print(f"  [{position}/{total}] rank {item.rank}: {clip.start:.1f}-{clip.end:.1f}s -> {name}")
         bar = RenderProgress(f"rank {item.rank}")
         try:
@@ -259,10 +261,10 @@ def run_cutting(
     selected: List[ScoredClip],
     video_path: Path,
     video_info: VideoInfo,
-    stem: str,
+    folder: str,
     rank: Optional[int] = None,
 ) -> int:
-    """Stage 7: cut the selected clips (original frame size) into temp/cuts."""
+    """Stage 7: cut selected clips into temp/cuts/<folder>/ (one folder per source video)."""
 
     def render(item: ScoredClip, out_path: Path, bar: RenderProgress) -> CutResult:
         return cut_clip(
@@ -271,7 +273,7 @@ def run_cutting(
         )
 
     return _render_selected(
-        config, selected, stem, rank, config.paths.temp_dir_path / "cuts", "cut", "", render
+        config, selected, folder, rank, render_dir(config, "cuts", folder), "cut", "", render
     )
 
 
@@ -280,10 +282,10 @@ def run_vertical(
     selected: List[ScoredClip],
     video_path: Path,
     video_info: VideoInfo,
-    stem: str,
+    folder: str,
     rank: Optional[int] = None,
 ) -> int:
-    """Stage 8: cut and format the selected clips as 9:16 vertical video into temp/vertical.
+    """Stage 8: cut and format selected clips into temp/vertical/<folder>/.
 
     The clip is cut from the original video and formatted in a single encode.
     """
@@ -295,5 +297,39 @@ def run_vertical(
         )
 
     return _render_selected(
-        config, selected, stem, rank, config.paths.temp_dir_path / "vertical", "format as vertical", "9x16", render
+        config, selected, folder, rank, render_dir(config, "vertical", folder), "format as vertical", "", render
+    )
+
+
+def run_subtitled(
+    config: AppConfig,
+    selected: List[ScoredClip],
+    transcript: Transcript,
+    video_path: Path,
+    video_info: VideoInfo,
+    folder: str,
+    rank: Optional[int] = None,
+) -> int:
+    """Stage 9: cut, format 9:16, and burn in subtitles, all in one encode per clip.
+
+    Clips go to temp/subtitled/<folder>/ (so the plain vertical clips from --vertical are
+    not overwritten). Each clip's generated .ass file is kept right beside its video, with
+    the same name, in that same folder. A clip whose range has no transcript text fails
+    with a clear message and the others are still rendered.
+    """
+
+    def render(item: ScoredClip, out_path: Path, bar: RenderProgress) -> CutResult:
+        subtitle_file = create_subtitle_file(
+            transcript.segments, item.clip.start, item.clip.end,
+            out_path.with_suffix(".ass"), config.subtitles,
+            config.vertical.width, config.vertical.height,
+        )
+        return render_vertical_clip(
+            video_path, item.clip.start, item.clip.end, out_path, config,
+            source_info=video_info, progress=bar, subtitle_file=subtitle_file.path,
+        )
+
+    return _render_selected(
+        config, selected, folder, rank, render_dir(config, "subtitled", folder),
+        "render with burned-in subtitles", "", render,
     )

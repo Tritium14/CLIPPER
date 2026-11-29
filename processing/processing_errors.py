@@ -1,4 +1,4 @@
-"""Exception types for the processing modules (cutting now; cropping and subtitles later)."""
+"""Exception types for the processing modules (cutting, cropping, and subtitles)."""
 
 from __future__ import annotations
 
@@ -17,3 +17,10 @@ class SourceVideoError(VideoCutError):
 
 class CutVerificationError(VideoCutError):
     """FFmpeg finished, but the resulting file failed the length or audio check."""
+
+
+class SubtitleError(VideoCutError):
+    """Subtitles for a clip could not be built (no transcript text in range, or the file could not be written).
+
+    A subclass of VideoCutError so a batch records the clip as failed and carries on.
+    """

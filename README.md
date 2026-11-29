@@ -1,10 +1,10 @@
 # CLIPPER
 
-**CLIPPER** is a command-line tool for finding promising short-form video moments from a timestamped transcript, refining their boundaries, ranking them, and cutting them from the original video. It can also format selected moments as full-frame **9:16 vertical videos** using FFmpeg.
+**CLIPPER** is a command-line tool for finding promising short-form video moments from a timestamped transcript, refining their boundaries, ranking them, and cutting them from the original video. It can also format selected moments as full-frame **9:16 vertical videos** with **burned-in subtitles** using FFmpeg.
 
 The AI works from the transcript: it suggests moments and rates their potential. Python then validates the suggestions, improves their start and end times, calculates the final scores, resolves overlaps, and controls the video-rendering steps.
 
-> **Important:** CLIPPER does not currently generate a transcript for you. Supply an SRT, VTT, or timestamped text transcript. The current command-line pipeline also does not expose a subtitle-burning step, even though subtitle-related settings are present in the configuration model.
+> **Important:** CLIPPER does not currently generate a transcript for you. Supply an SRT, VTT, or timestamped text transcript. Subtitles are burned in from that transcript (`--subtitles`); wording is never changed unless you turn on `subtitles.correct_text`.
 
 ---
 
@@ -22,6 +22,7 @@ The AI works from the transcript: it suggests moments and rates their potential.
 - [Transcript formats](#transcript-formats)
 - [Configuration](#configuration)
 - [Vertical video formatting](#vertical-video-formatting)
+- [Burned-in subtitles](#burned-in-subtitles)
 - [Saved data and output locations](#saved-data-and-output-locations)
 - [Logging and privacy](#logging-and-privacy)
 - [Troubleshooting](#troubleshooting)
@@ -44,6 +45,7 @@ The AI works from the transcript: it suggests moments and rates their potential.
 - Saves intermediate results as JSON so later stages can be run without repeating earlier AI requests.
 - Cuts selected ranges from the original source video.
 - Formats selected ranges as 9:16 vertical video with either center cropping or a blurred-background layout.
+- Burns synchronized subtitles (from your transcript, with optional word highlighting) into the vertical clips, in the same single encode.
 - Uses FFmpeg/ffprobe to inspect, encode, and verify video files.
 
 ### What the AI sees
@@ -59,13 +61,14 @@ The main pipeline is deliberately divided into reusable stages:
 | Stage | CLI flag | What happens | Saved result |
 |---|---|---|---|
 | 1. Input | `--video`, `--transcript` | Resolve the source video, inspect its metadata, and parse the transcript. | Source video cache and metadata as applicable |
-| 2. Detection | `--detect` | Ask the AI to identify possible highlights and rate them. | `*_candidates.json` |
-| 3. Refinement | `--refine` | Move rough AI timestamps toward natural sentence boundaries, adjust padding, and reject clips that cannot meet duration rules. | `*_refined.json` |
-| 4. Scoring and selection | `--select` | Calculate weighted scores, resolve overlaps, apply the score threshold, and rank the best clips. | `*_selected.json` |
-| 5. Cutting | `--cut` | Extract the selected time ranges at the source video's frame size. | `temp/cuts/` by default |
-| 6. Vertical rendering | `--vertical` | Extract and format selected ranges as 9:16 vertical video. | `temp/vertical/` by default |
+| 2. Detection | `--detect` | Ask the AI to identify possible highlights and rate them. | `data/candidates/<video>/candidates.json` |
+| 3. Refinement | `--refine` | Move rough AI timestamps toward natural sentence boundaries, adjust padding, and reject clips that cannot meet duration rules. | `data/candidates/<video>/refined.json` |
+| 4. Scoring and selection | `--select` | Calculate weighted scores, resolve overlaps, apply the score threshold, and rank the best clips. | `data/candidates/<video>/selected.json` |
+| 5. Cutting | `--cut` | Extract the selected time ranges at the source video's frame size. | `temp/cuts/<video>/` by default |
+| 6. Vertical rendering | `--vertical` | Extract and format selected ranges as 9:16 vertical video. | `temp/vertical/<video>/` by default |
+| 7. Subtitled rendering | `--subtitles` | Extract, format 9:16, and burn in subtitles from the transcript, in one encode. | `temp/subtitled/<video>/` (each clip with its `.ass` file beside it) |
 
-The normal order is **detect → refine → select → cut or vertical-render**. When several stage flags are supplied in one command, `main.py` runs the requested stages in that order.
+The normal order is **detect → refine → select → cut, vertical-render, or subtitle-render**. When several stage flags are supplied in one command, `main.py` runs the requested stages in that order.
 
 ### Reusing saved stages
 
@@ -75,7 +78,7 @@ Intermediate results are saved in JSON. This means you can run detection once, i
 python main.py --video "source.mp4" --vertical
 ```
 
-When a later stage needs an earlier result that was not created in the same command, CLIPPER loads the saved JSON file for that source. The source-name stem matters: keep using the same video input so the tool resolves the same saved-result filenames.
+When a later stage needs an earlier result that was not created in the same command, CLIPPER loads the saved JSON file for that source. The video's folder matters: keep using the same video input (same YouTube URL, or the same local file) so the tool resolves the same per-video folder.
 
 ---
 
@@ -344,16 +347,18 @@ All command-line options are listed below.
 |---|---|---|
 | `--cut` | None | Cut selected clips at the source video's frame size. Requires `--video`. |
 | `--vertical` | None | Cut selected clips and format them as 9:16 vertical video. Requires `--video`. |
-| `--rank` | `N` | With `--cut` or `--vertical`, render only the selected clip with this rank. Ranks start at 1. |
+| `--subtitles` | None | Cut selected clips, format them as 9:16, and burn in subtitles, all in one encode. Requires `--video` and `--transcript`. Writes to `temp/subtitled/<video>/` so plain `--vertical` clips are not overwritten. |
+| `--rank` | `N` | With `--cut`, `--vertical` or `--subtitles`, render only the selected clip with this rank. Ranks start at 1. |
 
 ### Important flag rules
 
 - `--detect`, `--refine`, and `--select` all require `--transcript`.
-- `--cut` and `--vertical` both require `--video`.
-- `--rank` is only valid with `--cut` or `--vertical`.
+- `--cut`, `--vertical` and `--subtitles` all require `--video`.
+- `--subtitles` also requires `--transcript`, because the subtitle text and timing come from it.
+- `--rank` is only valid with `--cut`, `--vertical` or `--subtitles`.
 - `--refine` without `--detect` loads previously saved candidates. Use `--candidates PATH` to choose a specific candidate file.
 - `--select` without `--refine` loads previously saved refined clips.
-- `--cut` or `--vertical` without `--select` loads the previously saved selection for the current video stem.
+- `--cut`, `--vertical` or `--subtitles` without `--select` loads the previously saved selection for the current video's folder.
 - `--clips` and `--min-score` override configuration values only for that invocation; they do not rewrite `config.json`.
 - If `--config` points to a path that does not exist, the current entry point falls back to default settings. Create the file first with `--write-default-config --config PATH` to avoid accidentally running with defaults.
 
@@ -387,7 +392,7 @@ For a vertical version:
 python main.py --video "source.mp4" --vertical --rank 1
 ```
 
-These examples expect a saved selection file for the same video stem. Run detection/refinement/selection first if one does not exist.
+These examples expect a saved selection file for the same video. Run detection/refinement/selection first if one does not exist.
 
 ### 4. Run detection once, then render later
 
@@ -414,7 +419,7 @@ python main.py --config "configs/local.json" --video "source.mp4" --transcript "
 ### 6. Refine a specific candidate JSON file
 
 ```bash
-python main.py --video "source.mp4" --transcript "transcript.srt" --refine --candidates "data/candidates/custom_candidates.json"
+python main.py --video "source.mp4" --transcript "transcript.srt" --refine --candidates "data/candidates/1/candidates.json"
 ```
 
 The candidate file must be in the JSON format produced by CLIPPER's detection stage.
@@ -485,10 +490,10 @@ Most tuning belongs in `config.json`. The application uses dataclass-based confi
 | `selection` | Number of clips, minimum score, and overlap handling. | `5` clips; minimum score `60`; overlap threshold `0.5`; merging enabled. |
 | `scoring_weights` | Relative importance of each AI-rated quality dimension. | Interestingness `0.30`, hook `0.20`, context `0.20`, emotional impact `0.10`, standalone quality `0.15`, relevance `0.05`. |
 | `vertical` | 9:16 output dimensions and background/cropping behavior. | `1080x1920`; crop mode `auto`; blur strength `30`; centered foreground. |
-| `subtitles` | Subtitle appearance settings represented in the config model. | Arial, 64px, white text, gold highlight, lower-third position. Not currently exposed as a rendering stage in the CLI. |
+| `subtitles` | Burned-in subtitle style and layout (used by `--subtitles`). | Arial bold, 64px, white text, black outline, gold word highlight, lower-third position, 4 words per line, 2 lines. |
 | `export` | Video/audio codec and encoding quality. | H.264 (`libx264`), AAC, CRF `18`, preset `medium`, 30 FPS, 192k audio. |
 | `downloads` | URL-download resolution, retries, cookies, and cache reuse. | Up to 1080p; MP4 merge; 3 retries; reuse existing downloads. |
-| `boundaries` | How far refinement searches for natural boundaries and how much padding to add. | Pause threshold `0.7s`; up to `15s` backward search; `20s` forward extension; `0.2s` lead-in and `0.4s` tail padding. |
+| `boundaries` | How far refinement searches for natural boundaries and how much padding to add. | Pause threshold `0.7s`; up to `15s` backward search; `20s` forward extension; `0.2s` lead-in and `0.4s` tail padding, then `1.0s` trimmed off the end (`boundaries.end_trim_seconds`) because caption end times run late and the next words would otherwise leak in. Set it to `0` to turn the trim off. A clip also never runs past the start of the next caption, even when auto-captions overlap. |
 | `paths` | Data, temporary, log, and output directories. | `output_clips/`, `temp/`, `data/`, and `logs/`. |
 
 ### Selection scoring
@@ -566,28 +571,84 @@ Useful settings in `vertical`:
 
 ---
 
+## Burned-in subtitles
+
+`--subtitles` renders each selected clip as a 1080 × 1920 video with subtitles permanently drawn on it. Cutting, vertical formatting and subtitles happen in **one FFmpeg encode**, so the video is not re-compressed repeatedly.
+
+```bash
+python main.py --video "source.mp4" --transcript "transcript.srt" --subtitles
+python main.py --video "source.mp4" --transcript "transcript.srt" --subtitles --rank 1
+```
+
+How it works:
+
+- **Timing.** Transcript segments inside the clip are shifted so the clip starts at 0:00 and are clamped to the clip's length. A segment that only partly overlaps the clip contributes just the words actually heard.
+- **Word timing is estimated.** A transcript only has start and end times per segment, so time inside a segment is shared between its words by length. Segment timing is exact; the word highlight is an estimate.
+- **Phrasing.** Text is split into short cues of at most `max_words_per_line` words per line and `max_lines` lines, at sentence ends first. Lines are also kept narrow enough for the frame, and a single very long word is shrunk to fit.
+- **Sound descriptions.** Tags such as `[Music]`, `[Applause]` and `[Laughter]` (and music-note symbols) are removed from the burned-in subtitles only. The AI still receives the full transcript with them. Text in round brackets is left alone. Set `subtitles.remove_sound_cues` to `false` to show them.
+- **Wording.** Apart from that, the transcript's text is used as written. Setting `subtitles.correct_text` to `true` applies only a tiny clean-up (standalone "i" becomes "I", an immediately repeated word is shown once).
+- **Placement.** Subtitles sit in the lower-middle area, above the bottom region covered by platform interface elements (`bottom_margin_px`, default 420 of 1920 px).
+
+Settings in `subtitles`:
+
+| Setting | Meaning |
+|---|---|
+| `font`, `font_size`, `bold` | Font (must be installed on your system), size in output pixels, bold on/off. |
+| `text_color`, `outline_color`, `highlight_color` | `#RRGGBB` colors. The highlight color marks the word being spoken. |
+| `outline_width` | Outline thickness in pixels. |
+| `position` | `lower_third`, `middle` or `top`. |
+| `bottom_margin_px`, `top_margin_px`, `side_margin_px` | Distance from the bottom edge, top edge (when `position` is `top`), and the left/right edges. |
+| `max_words_per_line`, `max_lines` | Size of each subtitle cue. |
+| `word_highlight` | Highlight each word as it is spoken (`true`) or show whole cues (`false`). |
+| `correct_text` | Opt-in light text clean-up (see above). |
+| `remove_sound_cues` | Leave `[Music]`-style tags out of the burned-in text (default `true`). The AI analysis is not affected. |
+
+Each clip's generated `.ass` file is kept right beside its video (same name, same folder, e.g. `temp/subtitled/<video>/rank01_0125-0310.ass`) so you can inspect it or open it in a subtitle editor. A clip whose time range has no transcript text fails with a clear message, and the other clips are still rendered.
+
+---
+
 ## Saved data and output locations
+
+Every source video has its own folder, and the folder has the same name under every working directory:
+
+- A video from YouTube is named by its **YouTube video ID**, for example `dQw4w9WgXcQ`.
+- Any other video (a local file, or a site that has no YouTube ID) gets the next free number: `1`, `2`, `3`, and so on.
+
+Numbers are remembered in `data/source_registry.json`, so the same local video (recognised by file name and size, wherever it is stored) always uses the same folder. The registry also records each video's name, so you can tell what folder `3` is.
 
 The default directory settings are:
 
 | Path | Purpose |
 |---|---|
 | `data/` | Persistent working data and downloaded source videos. |
-| `data/source_videos/` | Default cache folder for downloaded videos. |
-| `data/candidates/` | Saved candidate, refined, and selected-clip JSON files. |
-| `temp/cuts/` | Cut clips at the source frame size. |
-| `temp/vertical/` | 9:16 vertical renders. |
+| `data/source_videos/<video>/` | Downloaded source video and its metadata (YouTube videos only; local files stay where they are). |
+| `data/candidates/<video>/` | Saved `candidates.json`, `refined.json` and `selected.json` for that video. |
+| `data/source_registry.json` | Which number belongs to which non-YouTube video. |
+| `temp/cuts/<video>/` | Cut clips at the source frame size. |
+| `temp/vertical/<video>/` | 9:16 vertical renders (no subtitles). |
+| `temp/subtitled/<video>/` | 9:16 vertical renders with burned-in subtitles, each next to its generated `.ass` file. |
 | `logs/` | Application log files. |
 
-For a source named `source.mp4`, the intermediate JSON files use the source stem and end in:
+For example, after processing one YouTube video and one local file:
 
-- `source_candidates.json`
-- `source_refined.json`
-- `source_selected.json`
+```
+data/
+  source_registry.json
+  source_videos/dQw4w9WgXcQ/youtube_dQw4w9WgXcQ.mp4
+  candidates/dQw4w9WgXcQ/candidates.json  refined.json  selected.json
+  candidates/1/candidates.json  refined.json  selected.json
+temp/
+  subtitled/dQw4w9WgXcQ/rank01_0125-0310.mp4  rank01_0125-0310.ass
+  subtitled/1/rank02_0410-0555.mp4  rank02_0410-0555.ass
+```
+
+Files left by earlier versions (downloads directly in `data/source_videos/`, and flat `data/candidates/<name>_candidates.json` files) are moved into the new per-video folder automatically the next time that video is processed.
+
+If you run with only `--transcript` (no `--video`), the transcript file is numbered the same way. Later runs with `--video` use the video's own folder, so pass the same `--video` to every step of one workflow.
 
 The data files are written as JSON and include source metadata and a creation timestamp. They are saved atomically: CLIPPER writes a temporary file and replaces the destination only after the write succeeds.
 
-The current `--cut` and `--vertical` pipeline steps write to `temp/cuts/` and `temp/vertical/` respectively. Check those folders after rendering. The configured `paths.output_dir` exists in the configuration model, but the CLI rendering steps documented here use the temporary subfolders above.
+The current `--cut`, `--vertical` and `--subtitles` pipeline steps write to `temp/cuts/<video>/`, `temp/vertical/<video>/` and `temp/subtitled/<video>/` respectively. Check those folders after rendering. The configured `paths.output_dir` exists in the configuration model, but the CLI rendering steps documented here use the temporary subfolders above.
 
 ---
 
@@ -621,7 +682,7 @@ Only download and process videos you own or have permission to use, and follow t
 | No clips reach the score threshold | Scores are below `selection.min_score`. | Inspect the candidate/refined results and try a lower `--min-score`. |
 | No candidates or no transcript segments | The transcript is empty, malformed, untimed, or in the wrong format. | Check timestamps and ensure the file is SRT, VTT, or timestamped text. |
 | Transcript/video timing does not match | The transcript belongs to a different cut or has an offset. | Use the transcript for the exact source file or correct its timestamps before analysis. |
-| Saved candidate/refined/selection file not found | The previous stage was not run, or the source stem/config data directory differs. | Run the preceding stage first and use the same video input and config path. |
+| Saved candidate/refined/selection file not found | The previous stage was not run, or the video resolves to a different per-video folder (or the config data directory differs). | Run the preceding stage first and use the same video input and config path. |
 | Download fails for a restricted video | The source may require an authenticated session. | If you are authorized to access it, configure `downloads.cookies_file` with a valid cookies file and protect that file. |
 | URL is rejected as unsupported | The URL does not match a currently registered downloader platform. | Use a supported YouTube URL or a local video file. |
 | Render fails for one clip | The source range, codec, file, or FFmpeg operation failed. | Run with `--verbose`, inspect the log, and try the affected clip with `--rank N`. |
@@ -640,7 +701,7 @@ python main.py --verbose --video "source.mp4" --transcript "transcript.srt" --de
 ## Usage tips
 
 1. **Start with one source video.** Confirm that the transcript aligns before processing a long recording.
-2. **Use the exact same video input for later stages.** Saved intermediate files are named from the source stem. Changing the filename or using a transcript-only run can make later saved results harder to locate.
+2. **Use the exact same video input for later stages.** Saved intermediate files live in a folder named after the video (its YouTube ID, or a number for other videos). Changing the file name or size, or using a transcript-only run, can make later saved results harder to locate.
 3. **Keep detection separate when experimenting.** Once candidates are saved, you can adjust refinement and selection settings without making another AI request.
 4. **Do not set the score threshold too high at first.** Inspect the ranking, then increase `--min-score` after seeing how the model scores your material.
 5. **Use `--clips` to test quickly.** Render one or two clips before processing the full selection.
@@ -674,13 +735,13 @@ The source is organized by responsibility rather than putting the whole workflow
 |---|---|
 | `main.py` | CLI argument parsing, validation of flag combinations, configuration loading, and pipeline orchestration. |
 | `config.py` | Dataclass-based settings, provider presets, environment overrides, and configuration validation. |
-| `pipeline_steps.py` | Coordinates detection, refinement, selection, cutting, vertical rendering, and saved-result loading. |
+| `pipeline_steps.py` | Coordinates detection, refinement, selection, cutting, vertical rendering, subtitled rendering, and saved-result loading. |
 | `dependency_checker.py` | Checks Python version, packages, FFmpeg/FFprobe, subtitle-filter support, and AI setup. |
 | `logging_setup.py` | Console/file logging, log rotation, and secret-value redaction. |
 | `input/` | Local video loading, URL downloads, metadata probing, transcript parsing, and transcript validation. |
 | `analysis/` | Transcript chunking, AI highlight detection, candidate validation/storage, clip scoring, and selection. |
 | `optimization/` | Clip boundary refinement, duration checks, overlap handling, and refined-result storage. |
-| `processing/` | FFmpeg cutting, vertical formatting, encoding, progress display, and processing errors. |
+| `processing/` | FFmpeg cutting, vertical formatting, subtitle generation (`subtitle_renderer.py`), encoding, progress display, and processing errors. |
 | `tests/` | Automated tests for core behavior. |
 
 When adding a new feature, try to keep CLI parsing in `main.py`, workflow orchestration in `pipeline_steps.py`, configuration in `config.py`, and the actual implementation in the relevant package. This keeps each module focused and makes the pipeline easier to test.
@@ -692,7 +753,8 @@ When adding a new feature, try to keep CLI parsing in `main.py`, workflow orches
 - A timestamped transcript must be supplied; automatic speech recognition/transcription is not part of the current CLI workflow.
 - Highlight detection is transcript-based. It does not inspect frames to identify visual events, faces, scene changes, or on-screen text.
 - The downloader currently registers YouTube URL handling; other platforms need their own downloader handler and validation support.
-- The current CLI exposes normal cutting and vertical formatting, but not a subtitle-generation/burning command. Subtitle appearance settings are present in `config.py`, but do not assume they are applied to rendered clips by the commands documented here.
+- Subtitles come from the transcript you supply; CLIPPER does not transcribe audio. Word highlighting uses estimated word times (see *Burned-in subtitles*).
+- On Windows, the subtitle font must be installed (Arial is by default). If a configured font is missing, FFmpeg substitutes another one.
 - The vertical formatter offers `auto`, `center_crop`, and `blurred_background`; it is not a subject-tracking or face-tracking cropper.
 - AI suggestions and scores are model judgments. Review the selected moments before publishing.
 

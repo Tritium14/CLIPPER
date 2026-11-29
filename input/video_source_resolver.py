@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -10,7 +11,8 @@ from typing import Optional
 from config import AppConfig
 from input.input_errors import VideoInputError, VideoProbeError
 from input.local_video_loader import clean_path_input, load_local_video
-from input.video_downloader import ProgressCallback, download_video
+from input.source_folders import local_folder_name, remote_folder_name
+from input.video_downloader import ProgressCallback, download_video, validate_url
 from input.video_probe import VideoInfo, probe_video
 
 logger = logging.getLogger(__name__)
@@ -28,6 +30,8 @@ class ResolvedVideo:
     source_url: str  # empty for local files
     from_cache: bool
     is_remote: bool
+    video_id: str = ""  # platform video ID for downloads, empty for local files
+    folder: str = ""  # this video's folder name under data/ and temp/ (YouTube ID or a number)
 
     @property
     def path(self) -> Path:
@@ -40,6 +44,8 @@ class ResolvedVideo:
             lines.append(f"URL:      {self.source_url}")
         origin = "cached download" if self.from_cache else ("downloaded" if self.is_remote else "local file")
         lines.append(f"Path:     {self.path} ({origin})")
+        if self.folder:
+            lines.append(f"Folder:   {self.folder}")
         lines.append(f"Details:  {self.info.describe()}")
         return "\n".join(lines)
 
@@ -58,9 +64,31 @@ def normalize_url(text: str) -> str:
     return cleaned
 
 
+def _adopt_legacy_download(legacy_dir: Path, prefix: str, cache_dir: Path) -> None:
+    """Move a video downloaded before per-video folders existed (<legacy_dir>/<prefix>.*) into its folder.
+
+    Saves downloading it again. Does nothing if the folder already holds that video.
+    """
+    if not legacy_dir.is_dir() or any(cache_dir.glob(f"{prefix}.*")):
+        return
+    for old in legacy_dir.glob(f"{prefix}.*"):
+        if not old.is_file():
+            continue
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(old), str(cache_dir / old.name))
+            logger.info("Moved earlier download %s into %s", old.name, cache_dir)
+        except OSError as exc:
+            logger.warning("Could not move %s into %s: %s", old, cache_dir, exc)
+
+
 def _resolve_url(text: str, config: AppConfig, progress_callback: Optional[ProgressCallback]) -> ResolvedVideo:
     url = normalize_url(text)
-    cache_dir = config.paths.data_dir_path / config.downloads.cache_dir
+    validated = validate_url(url)
+    folder = remote_folder_name(config.paths.data_dir_path, validated.platform, validated.video_id)
+    downloads_dir = config.paths.data_dir_path / config.downloads.cache_dir
+    cache_dir = downloads_dir / folder
+    _adopt_legacy_download(downloads_dir, validated.cache_prefix, cache_dir)
 
     result = download_video(url, cache_dir, config.downloads, progress_callback)
     try:
@@ -80,6 +108,8 @@ def _resolve_url(text: str, config: AppConfig, progress_callback: Optional[Progr
         source_url=result.source_url,
         from_cache=result.from_cache,
         is_remote=True,
+        video_id=result.video_id,
+        folder=folder,
     )
 
 
@@ -107,4 +137,5 @@ def resolve_video_source(
         source_url="",
         from_cache=False,
         is_remote=False,
+        folder=local_folder_name(config.paths.data_dir_path, info.path, info.size_bytes),
     )

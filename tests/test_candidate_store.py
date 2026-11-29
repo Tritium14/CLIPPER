@@ -59,8 +59,8 @@ def test_malformed_files_raise(tmp_path):
 def test_safe_name_and_path(tmp_path):
     assert safe_name("My Video: Part 1?") == "My_Video_Part_1"
     assert safe_name("???") == "source"
-    path = candidate_file_path(tmp_path, "youtube_abc")
-    assert path == tmp_path / "candidates" / "youtube_abc_candidates.json"
+    path = candidate_file_path(tmp_path, "dQw4w9WgXcQ")
+    assert path == tmp_path / "candidates" / "dQw4w9WgXcQ" / "candidates.json"
 
 
 def test_report_ranks_by_interestingness():

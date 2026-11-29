@@ -59,7 +59,7 @@ def test_missing_and_malformed_files_raise(tmp_path):
 
 
 def test_file_path(tmp_path):
-    assert refined_file_path(tmp_path, "youtube_abc") == tmp_path / "candidates" / "youtube_abc_refined.json"
+    assert refined_file_path(tmp_path, "dQw4w9WgXcQ") == tmp_path / "candidates" / "dQw4w9WgXcQ" / "refined.json"
 
 
 def test_reports_show_times_notes_and_reasons():

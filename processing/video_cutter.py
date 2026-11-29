@@ -90,7 +90,8 @@ def cut_filename(
     An optional tag is appended before the extension, e.g. 'my_video_rank01_0125-0310_9x16.mp4'.
     """
     suffix = f"_{safe_name(tag)}" if tag else ""
-    return f"{safe_name(stem)}_rank{rank:02d}_{int(start):04d}-{int(round(end)):04d}{suffix}.{container}"
+    prefix = f"{safe_name(stem)}_" if stem.strip() else ""
+    return f"{prefix}rank{rank:02d}_{int(start):04d}-{int(round(end)):04d}{suffix}.{container}"
 
 
 def audio_fade_filter(duration: float, config: AppConfig) -> str:

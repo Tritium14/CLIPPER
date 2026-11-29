@@ -15,6 +15,8 @@ Usage:
     python main.py --video "PATH_OR_URL" --cut                 (cut the saved selection)
     python main.py --video "PATH_OR_URL" --cut --rank 1        (cut only the best clip)
     python main.py --video "PATH_OR_URL" --vertical            (cut + format 9:16, 1080x1920)
+    python main.py --video "PATH_OR_URL" --transcript "transcript.srt" --subtitles
+                                                               (cut + format 9:16 + burned-in subtitles)
 """
 
 from __future__ import annotations
@@ -30,11 +32,14 @@ from analysis.clip_models import ClipCandidate
 from config import AppConfig, ConfigError, load_config
 from dependency_checker import all_required_ok, format_report, run_all_checks
 from input.input_errors import TranscriptError, VideoInputError
+from input.source_folders import local_folder_name
+from input.transcript_models import Transcript
 from input.transcript_parser import load_transcript
 from input.video_source_resolver import resolve_video_source
 from logging_setup import setup_logging
 from analysis.clip_scorer import ScoredClip
 from optimization.refined_clip import RefinedClip
+from processing.output_layout import migrate_legacy_data
 from pipeline_steps import (
     load_saved_candidates,
     load_saved_refined,
@@ -44,6 +49,7 @@ from pipeline_steps import (
     run_detection,
     run_refinement,
     run_selection,
+    run_subtitled,
     run_vertical,
 )
 
@@ -87,7 +93,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Cut the selected clips and format them as 9:16 vertical video (needs --video; uses --select results or the saved file).",
     )
-    parser.add_argument("--rank", type=int, metavar="N", help="With --cut or --vertical: only the selected clip with this rank.")
+    parser.add_argument(
+        "--subtitles",
+        action="store_true",
+        help=(
+            "Cut, format as 9:16 and burn in subtitles from the transcript, in one encode "
+            "(needs --video and --transcript; uses --select results or the saved file)."
+        ),
+    )
+    parser.add_argument(
+        "--rank", type=int, metavar="N", help="With --cut, --vertical or --subtitles: only the selected clip with this rank."
+    )
     parser.add_argument("--verbose", action="store_true", help="Show DEBUG-level log messages on the console.")
     return parser
 
@@ -105,21 +121,47 @@ def _cut_selection(
     args: argparse.Namespace,
     config: AppConfig,
     resolved,
-    stem: str,
+    folder: str,
     selected: Optional[List[ScoredClip]],
+    transcript: Optional[Transcript] = None,
 ) -> int:
-    """Run the cutting and/or vertical step, loading the saved selection if none was just made."""
+    """Run the cutting, vertical and/or subtitle step, loading the saved selection if none was just made."""
     if selected is None:
-        code, selected = load_saved_selection(config, stem)
+        code, selected = load_saved_selection(config, folder)
         if code != 0:
             return code
     result = 0
     if args.cut:
-        result = run_cutting(config, selected, resolved.path, resolved.info, stem, rank=args.rank)
+        result = run_cutting(config, selected, resolved.path, resolved.info, folder, rank=args.rank)
     if args.vertical:
-        code = run_vertical(config, selected, resolved.path, resolved.info, stem, rank=args.rank)
+        code = run_vertical(config, selected, resolved.path, resolved.info, folder, rank=args.rank)
+        result = result or code
+    if args.subtitles:
+        code = run_subtitled(config, selected, transcript, resolved.path, resolved.info, folder, rank=args.rank)
         result = result or code
     return result
+
+
+def _source_folder_and_name(config: AppConfig, resolved, transcript: Transcript):
+    """The per-video folder name and display name for this run.
+
+    With a video, the folder comes from the video (YouTube ID, or a number). With only a
+    transcript, the transcript file itself is numbered the same way. Files saved by older
+    versions (flat names in data/candidates/) are moved into the folder the first time.
+    """
+    if resolved:
+        folder, name, legacy_stem = resolved.folder, resolved.source_name, resolved.path.stem
+    else:
+        path = transcript.source_path or Path("transcript")
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        folder = local_folder_name(config.paths.data_dir_path, path, size)
+        legacy_stem = path.stem
+        name = legacy_stem
+    migrate_legacy_data(config, legacy_stem, folder)
+    return folder, name
 
 
 def _run_pipeline(args: argparse.Namespace, config: AppConfig) -> int:
@@ -135,7 +177,8 @@ def _run_pipeline(args: argparse.Namespace, config: AppConfig) -> int:
 
     if not args.transcript:
         if args.cut or args.vertical:
-            return _cut_selection(args, config, resolved, resolved.path.stem, None)
+            migrate_legacy_data(config, resolved.path.stem, resolved.folder)
+            return _cut_selection(args, config, resolved, resolved.folder, None)
         return 0
 
     duration = resolved.info.duration_seconds if resolved else None
@@ -148,37 +191,34 @@ def _run_pipeline(args: argparse.Namespace, config: AppConfig) -> int:
         print()
     print(transcript.summary())
 
-    stem = resolved.path.stem if resolved else (
-        transcript.source_path.stem if transcript.source_path else "transcript"
-    )
-    name = resolved.source_name if resolved else stem
+    folder, name = _source_folder_and_name(config, resolved, transcript)
 
     candidates: List[ClipCandidate] = []
     refined: List[RefinedClip] = []
     selected: Optional[List[ScoredClip]] = None
 
     if args.detect:
-        code, candidates = run_detection(config, transcript, name, stem)
+        code, candidates = run_detection(config, transcript, name, folder)
         if code != 0:
             return code
     if args.refine:
         if not args.detect:
-            code, candidates = load_saved_candidates(args.candidates, config, stem)
+            code, candidates = load_saved_candidates(args.candidates, config, folder)
             if code != 0:
                 return code
-        code, refined = run_refinement(config, transcript, candidates, name, stem)
+        code, refined = run_refinement(config, transcript, candidates, name, folder)
         if code != 0:
             return code
     if args.select:
         if not args.refine:
-            code, refined = load_saved_refined(config, stem)
+            code, refined = load_saved_refined(config, folder)
             if code != 0:
                 return code
-        code, selected = run_selection(config, refined, name, stem)
+        code, selected = run_selection(config, refined, name, folder)
         if code != 0:
             return code
-    if args.cut or args.vertical:
-        return _cut_selection(args, config, resolved, stem, selected)
+    if args.cut or args.vertical or args.subtitles:
+        return _cut_selection(args, config, resolved, folder, selected, transcript)
     return 0
 
 
@@ -188,10 +228,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     if (args.detect or args.refine or args.select) and not args.transcript:
         parser.error("--detect, --refine, and --select need --transcript.")
-    if (args.cut or args.vertical) and not args.video:
-        parser.error("--cut and --vertical need --video.")
-    if args.rank is not None and not (args.cut or args.vertical):
-        parser.error("--rank is only used with --cut or --vertical.")
+    if (args.cut or args.vertical or args.subtitles) and not args.video:
+        parser.error("--cut, --vertical and --subtitles need --video.")
+    if args.subtitles and not args.transcript:
+        parser.error("--subtitles needs --transcript (the subtitle text and timing come from it).")
+    if args.rank is not None and not (args.cut or args.vertical or args.subtitles):
+        parser.error("--rank is only used with --cut, --vertical or --subtitles.")
     config_path = Path(args.config)
 
     if args.write_default_config:

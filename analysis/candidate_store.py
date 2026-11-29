@@ -21,9 +21,9 @@ def safe_name(name: str) -> str:
     return cleaned or "source"
 
 
-def candidate_file_path(data_dir: Path, name: str) -> Path:
-    """Where the candidates for a source are stored: <data_dir>/candidates/<name>_candidates.json."""
-    return Path(data_dir) / "candidates" / f"{safe_name(name)}_candidates.json"
+def candidate_file_path(data_dir: Path, source_folder: str) -> Path:
+    """Where the candidates for a source are stored: <data_dir>/candidates/<source_folder>/candidates.json."""
+    return Path(data_dir) / "candidates" / source_folder / "candidates.json"
 
 
 def save_candidates(path: Path, candidates: List[ClipCandidate], source_name: str = "") -> None:

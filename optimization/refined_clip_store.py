@@ -8,16 +8,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-from analysis.candidate_store import safe_name
 from optimization.optimization_errors import RefinedClipStoreError
 from optimization.refined_clip import RefinedClip
 
 logger = logging.getLogger(__name__)
 
 
-def refined_file_path(data_dir: Path, name: str) -> Path:
-    """Where the refined clips for a source are stored: <data_dir>/candidates/<name>_refined.json."""
-    return Path(data_dir) / "candidates" / f"{safe_name(name)}_refined.json"
+def refined_file_path(data_dir: Path, source_folder: str) -> Path:
+    """Where the refined clips for a source are stored: <data_dir>/candidates/<source_folder>/refined.json."""
+    return Path(data_dir) / "candidates" / source_folder / "refined.json"
 
 
 def save_refined_clips(path: Path, clips: List[RefinedClip], source_name: str = "") -> None:

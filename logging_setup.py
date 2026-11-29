@@ -53,6 +53,35 @@ def redact_text(text: str) -> str:
     return text
 
 
+class ConsoleFormatter(logging.Formatter):
+    """Short, friendly console lines (the log file keeps the full timestamped format).
+
+    INFO     -> the message only
+    WARNING  -> "Warning: <message>"
+    ERROR    -> "Error: <message>"
+    DEBUG    -> "[debug] <logger name>: <message>"
+    """
+
+    def __init__(self) -> None:
+        super().__init__("%(message)s")
+
+    def format(self, record: logging.LogRecord) -> str:
+        message = record.getMessage()
+        if record.levelno >= logging.CRITICAL:
+            text = f"Critical: {message}"
+        elif record.levelno >= logging.ERROR:
+            text = f"Error: {message}"
+        elif record.levelno >= logging.WARNING:
+            text = f"Warning: {message}"
+        elif record.levelno <= logging.DEBUG:
+            text = f"[debug] {record.name}: {message}"
+        else:
+            text = message
+        if record.exc_info:
+            text += "\n" + self.formatException(record.exc_info)
+        return text
+
+
 def setup_logging(log_dir: Path, level: int = logging.INFO) -> None:
     """Configure root logging to the console and a rotating log file.
 
@@ -68,7 +97,7 @@ def setup_logging(log_dir: Path, level: int = logging.INFO) -> None:
 
     console = logging.StreamHandler()
     console.setLevel(level)
-    console.setFormatter(formatter)
+    console.setFormatter(ConsoleFormatter())  # short lines on screen; the file keeps the full format
     console.addFilter(redactor)
     root.addHandler(console)
 

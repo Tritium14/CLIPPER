@@ -1,8 +1,8 @@
 """Turns a clip of a landscape (or any) video into a full-frame 9:16 vertical clip (Stage 8).
 
 The clip is cut from the ORIGINAL source and formatted in one FFmpeg pass, so the
-video is encoded once. Stage 9 will add the subtitle filter to the same pass by
-appending to the graph returned by build_vertical_filtergraph().
+video is encoded once. Since Stage 9 the burned-in subtitle filter is appended to the
+same graph (pass subtitle_file), so cutting, formatting and subtitling are still one encode.
 
 Rules (from the project specification): never stretch or squash, never leave black
 bars, fill the whole 1080x1920 frame, blurred backgrounds are allowed.
@@ -28,6 +28,7 @@ from typing import Callable, Dict, List, Optional
 from config import AppConfig, VerticalConfig
 from input.video_probe import VideoInfo, probe_video
 from processing.ffmpeg_runner import ProgressCallback, run_ffmpeg
+from processing.subtitle_renderer import ass_filter_expression
 from processing.video_cutter import CutResult, Runner, build_encode_options, run_clip_encode
 
 logger = logging.getLogger(__name__)
@@ -41,6 +42,8 @@ BLUR_DOWNSCALE = 4
 BLUR_RADIUS_PER_POINT = 2 / 3
 
 OUTPUT_LABEL = "vout"
+# Label between the vertical formatting and the subtitle filter (only used with subtitles).
+UNSUBTITLED_LABEL = "vplain"
 
 
 @dataclass(frozen=True)
@@ -144,11 +147,13 @@ def build_vertical_filtergraph(
     config: AppConfig,
     input_label: str = "0:v",
     output_label: str = OUTPUT_LABEL,
+    subtitle_file: Optional[Path] = None,
 ) -> str:
     """Build the FFmpeg -filter_complex text that produces the vertical video as [output_label].
 
-    The frame rate and pixel format come from the export settings. Stage 9 appends
-    its subtitle filter by taking [output_label] as its input.
+    The frame rate and pixel format come from the export settings. With subtitle_file
+    (an ASS file made by subtitle_renderer) the subtitles are burned into the finished
+    1080x1920 frame by an ``ass`` filter at the end of the same graph.
     """
     plan = plan_vertical(source, config.vertical)
     builder = _MODE_BUILDERS.get(plan.mode)
@@ -156,7 +161,12 @@ def build_vertical_filtergraph(
         raise ValueError(f"Unknown crop mode '{plan.mode}'.")
     graph = builder(config.vertical, source.width, source.height, config.export.fps, input_label)
     # Convert to the export pixel format as the last step, then label the result.
-    return f"{graph},format={config.export.pixel_format}[{output_label}]"
+    if subtitle_file is None:
+        return f"{graph},format={config.export.pixel_format}[{output_label}]"
+    return (
+        f"{graph},format={config.export.pixel_format}[{UNSUBTITLED_LABEL}];"
+        f"[{UNSUBTITLED_LABEL}]{ass_filter_expression(subtitle_file)}[{output_label}]"
+    )
 
 
 def build_vertical_command(
@@ -168,10 +178,13 @@ def build_vertical_command(
     config: AppConfig,
     source_info: VideoInfo,
     include_audio: bool = True,
+    subtitle_file: Optional[Path] = None,
 ) -> List[str]:
     """FFmpeg arguments that cut [start, start+duration) from the source and format it 9:16.
 
     -ss comes before -i (fast, accurate seek); the filter graph runs on the cut range only.
+    Because of that seek, the output clock starts at 0 at the clip start, which is exactly
+    what the subtitle times (relative to the clip start) expect.
     """
     command = [
         ffmpeg,
@@ -182,7 +195,7 @@ def build_vertical_command(
         "-ss", f"{start:.3f}",
         "-i", str(source),
         "-t", f"{duration:.3f}",
-        "-filter_complex", build_vertical_filtergraph(source_info, config),
+        "-filter_complex", build_vertical_filtergraph(source_info, config, subtitle_file=subtitle_file),
         "-map", f"[{OUTPUT_LABEL}]",
     ]
     if include_audio:
@@ -202,8 +215,12 @@ def render_vertical_clip(
     runner: Runner = run_ffmpeg,
     verify: bool = True,
     progress: Optional[ProgressCallback] = None,
+    subtitle_file: Optional[Path] = None,
 ) -> CutResult:
     """Cut source[start:end] and write it as a vertical clip of exactly width x height.
+
+    With subtitle_file (an .ass file whose times are relative to the clip start) the
+    subtitles are burned in during the same encode.
 
     Uses the same safeguards as cut_clip (duration limit before and after, temporary
     file, FFmpeg errors logged and raised, output verified) and additionally checks
@@ -226,7 +243,8 @@ def render_vertical_clip(
 
     def factory(ffmpeg: str, temp_output: Path, clip_start: float, duration: float, audio: bool) -> List[str]:
         return build_vertical_command(
-            ffmpeg, source, clip_start, duration, temp_output, config, source_info, include_audio=audio
+            ffmpeg, source, clip_start, duration, temp_output, config, source_info,
+            include_audio=audio, subtitle_file=subtitle_file,
         )
 
     return run_clip_encode(

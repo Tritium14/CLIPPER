@@ -47,6 +47,8 @@ _FILLER_WORDS = frozenset(
 )
 MIN_PUNCTUATION_RATIO = 0.2
 MAX_FILLER_TRIM = 3
+# The end trim never cuts the last caption shorter than this.
+MIN_LAST_SEGMENT_SECONDS = 0.5
 
 
 class _Reject(Exception):
@@ -309,7 +311,14 @@ def _refine_candidate(candidate: ClipCandidate, tl: SentenceTimeline, config: Ap
     start = max(seg_first.start - cfg.lead_in_padding_seconds, min(previous_end, seg_first.start), 0.0)
     end = seg_last.effective_end + cfg.tail_padding_seconds
     if last + 1 < tl.count:
-        end = min(end, max(segments[last + 1].start, seg_last.effective_end))
+        # Never run into the next caption. Auto-captions overlap: the last caption is still on
+        # screen for a second or two after the next one has started, so its end time is too late.
+        end = min(end, max(segments[last + 1].start, seg_last.start + MIN_LAST_SEGMENT_SECONDS))
+    # Caption end times usually run later than the speech, so the next words can leak into
+    # the clip. Finish a little early, but keep the last caption partly in and the minimum length.
+    if cfg.end_trim_seconds > 0:
+        floor = max(seg_last.start + MIN_LAST_SEGMENT_SECONDS, start + limits.min_seconds)
+        end = max(end - cfg.end_trim_seconds, min(floor, end))
     start = round(start, 3)
     end = round(end, 3)
 

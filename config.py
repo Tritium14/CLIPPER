@@ -292,10 +292,14 @@ class SubtitleConfig:
     outline_width: int = 4
     position: str = "lower_third"  # top | middle | lower_third
     bottom_margin_px: int = 420  # keeps text above the platform UI area
+    top_margin_px: int = 250  # distance from the top edge when position is "top"
+    side_margin_px: int = 64  # left/right margin; text never goes closer to the edge than this
+    bold: bool = True
     max_words_per_line: int = 4
     max_lines: int = 2
     word_highlight: bool = True
     correct_text: bool = False  # keep the original transcript wording by default
+    remove_sound_cues: bool = True  # leave "[Music]", "[Applause]" etc. out of the burned-in text only
 
     def validate(self) -> None:
         _require(bool(self.font.strip()), "subtitles.font cannot be empty.")
@@ -311,6 +315,8 @@ class SubtitleConfig:
             f"subtitles.position must be one of {SUBTITLE_POSITIONS}.",
         )
         _require(self.bottom_margin_px >= 0, "subtitles.bottom_margin_px cannot be negative.")
+        _require(self.top_margin_px >= 0, "subtitles.top_margin_px cannot be negative.")
+        _require(0 <= self.side_margin_px <= 400, "subtitles.side_margin_px must be between 0 and 400.")
         _require(1 <= self.max_words_per_line <= 12, "subtitles.max_words_per_line must be 1-12.")
         _require(1 <= self.max_lines <= 4, "subtitles.max_lines must be 1-4.")
 
@@ -382,6 +388,7 @@ class BoundaryConfig:
     max_extend_seconds: float = 20.0  # how far past the AI's end to look for a sentence end
     lead_in_padding_seconds: float = 0.2  # breathing room before the first word
     tail_padding_seconds: float = 0.4  # breathing room after the last word
+    end_trim_seconds: float = 1.0  # cut this much off the finished end: caption end times run late, so the next words leak in
     min_retained_fraction: float = 0.5  # a shortened clip must keep at least this much
     trim_filler: bool = True  # drop leading/trailing filler such as "um, yeah."
 
@@ -394,6 +401,7 @@ class BoundaryConfig:
             0 <= self.lead_in_padding_seconds <= 2 and 0 <= self.tail_padding_seconds <= 2,
             "boundaries padding values must be between 0 and 2 seconds.",
         )
+        _require(0 <= self.end_trim_seconds <= 5, "boundaries.end_trim_seconds must be between 0 and 5.")
         _require(
             0.1 <= self.min_retained_fraction <= 1.0,
             "boundaries.min_retained_fraction must be between 0.1 and 1.0.",

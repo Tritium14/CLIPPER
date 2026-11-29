@@ -271,3 +271,26 @@ def test_fade_settings_are_validated():
     config.export.audio_fade_in_seconds = 5
     with pytest.raises(ConfigError):
         config.validate()
+
+
+# --- subtitles (Stage 9): same single encode ----------------------------------------------
+
+
+def test_graph_without_subtitles_is_unchanged(config):
+    graph = build_vertical_filtergraph(info(1920, 1080), config)
+    assert graph.endswith("format=yuv420p[vout]") and "ass=" not in graph
+
+
+def test_subtitle_filter_is_chained_onto_the_vertical_graph(config):
+    graph = build_vertical_filtergraph(info(1920, 1080), config, subtitle_file=Path("temp/subtitles/a.ass"))
+    assert graph.endswith("format=yuv420p[vplain];[vplain]ass=filename=temp/subtitles/a.ass[vout]")
+
+
+def test_subtitle_command_is_still_one_encode(config):
+    command = build_vertical_command(
+        "ffmpeg", Path("src.mp4"), 10.0, 30.0, Path("out.mp4"), config, info(1920, 1080),
+        subtitle_file=Path("a.ass"),
+    )
+    assert command.count("-i") == 1 and "-filter_complex" in command
+    assert "ass=filename=a.ass" in command[command.index("-filter_complex") + 1]
+    assert command[command.index("-map") + 1] == "[vout]"
