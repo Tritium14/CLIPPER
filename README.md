@@ -24,6 +24,7 @@ The AI works from the transcript: it suggests moments and rates their potential.
 - [Vertical video formatting](#vertical-video-formatting)
 - [Burned-in subtitles](#burned-in-subtitles)
 - [Saved data and output locations](#saved-data-and-output-locations)
+- [Clip database (CSV)](#clip-database-csv)
 - [Logging and privacy](#logging-and-privacy)
 - [Troubleshooting](#troubleshooting)
 - [Usage tips](#usage-tips)
@@ -46,6 +47,8 @@ The AI works from the transcript: it suggests moments and rates their potential.
 - Cuts selected ranges from the original source video.
 - Formats selected ranges as 9:16 vertical video with either center cropping or a blurred-background layout.
 - Burns synchronized subtitles (from your transcript, with optional word highlighting) into the vertical clips, in the same single encode.
+- Exports finished subtitled clips to the output folder, never overwrites existing files, skips clips already exported on an earlier run, and retries failed ones.
+- Records every clip in a crash-safe CSV database (`clips_database.csv`) that is updated as each clip starts, finishes, or fails.
 - Uses FFmpeg/ffprobe to inspect, encode, and verify video files.
 
 ### What the AI sees
@@ -66,7 +69,7 @@ The main pipeline is deliberately divided into reusable stages:
 | 4. Scoring and selection | `--select` | Calculate weighted scores, resolve overlaps, apply the score threshold, and rank the best clips. | `data/candidates/<video>/selected.json` |
 | 5. Cutting | `--cut` | Extract the selected time ranges at the source video's frame size. | `temp/cuts/<video>/` by default |
 | 6. Vertical rendering | `--vertical` | Extract and format selected ranges as 9:16 vertical video. | `temp/vertical/<video>/` by default |
-| 7. Subtitled rendering | `--subtitles` | Extract, format 9:16, and burn in subtitles from the transcript, in one encode. | `temp/subtitled/<video>/` (each clip with its `.ass` file beside it) |
+| 7. Subtitled rendering and export | `--subtitles` | Extract, format 9:16, burn in subtitles in one encode, then copy the finished clip to the output folder. | `output_clips/<video>/` (final clips); `temp/subtitled/<video>/` while rendering |
 
 The normal order is **detect → refine → select → cut, vertical-render, or subtitle-render**. When several stage flags are supplied in one command, `main.py` runs the requested stages in that order.
 
@@ -321,6 +324,10 @@ All command-line options are listed below.
 | `--check` | None | Check Python packages, FFmpeg, FFprobe, subtitle-filter support, and AI provider configuration. |
 | `--test-ai` | None | Send a small test request to the configured AI provider. |
 | `--show-config` | None | Print the effective configuration without API-key values. |
+| `--no-export` | None | With `--subtitles`: keep the clip in `temp/` instead of copying it to the output folder. |
+| `--overwrite` | None | With `--subtitles`: re-render clips already exported and replace existing output files (also set by `paths.overwrite_existing`). |
+| `--metadata` | None | With `--subtitles`: write a `.txt` with title, description and hashtags next to each exported clip. |
+| `--show-csv` | None | Print the clip database (`clips_database.csv` in the output folder) and exit. |
 | `--verbose` | None | Show DEBUG-level log messages on the console. |
 
 ### Input flags
@@ -627,6 +634,8 @@ The default directory settings are:
 | `temp/cuts/<video>/` | Cut clips at the source frame size. |
 | `temp/vertical/<video>/` | 9:16 vertical renders (no subtitles). |
 | `temp/subtitled/<video>/` | 9:16 vertical renders with burned-in subtitles, each next to its generated `.ass` file. |
+| `output_clips/<video>/` | **Final exported clips**, named `01_<title>.mp4`, plus optional `.txt` metadata. |
+| `output_clips/clips_database.csv` | The clip database (see below). Lives in `paths.output_dir`. |
 | `logs/` | Application log files. |
 
 For example, after processing one YouTube video and one local file:
@@ -649,6 +658,48 @@ If you run with only `--transcript` (no `--video`), the transcript file is numbe
 The data files are written as JSON and include source metadata and a creation timestamp. They are saved atomically: CLIPPER writes a temporary file and replaces the destination only after the write succeeds.
 
 The current `--cut`, `--vertical` and `--subtitles` pipeline steps write to `temp/cuts/<video>/`, `temp/vertical/<video>/` and `temp/subtitled/<video>/` respectively. Check those folders after rendering. The configured `paths.output_dir` exists in the configuration model, but the CLI rendering steps documented here use the temporary subfolders above.
+
+---
+
+## Clip database (CSV)
+
+Every clip that `--cut`, `--vertical` or `--subtitles` renders gets one row in `clips_database.csv`, stored in the output folder (`paths.output_dir`, default `output_clips/`).
+
+The row is written **before** the clip starts rendering (status `processing`) and updated when it finishes (`exported`) or fails (`failed`, with the error text). If the program crashes, the file still shows what was done and what was in progress. Updates replace the clip's row (found by `clip_id`); they never create duplicates.
+
+| Column | Meaning |
+|---|---|
+| `clip_id` | Stable ID: `<video folder>_<cut/vertical/subtitled>_<start>-<end>`, built from the final times (not the rank). |
+| `source_folder`, `source_name`, `source_url` | Which video the clip came from (URL is empty for local files). |
+| `render_type` | `cut`, `vertical` or `subtitled`. |
+| `rank`, `title` | Position in the selection and the AI's title. |
+| `original_start`, `original_end` | The AI's suggested times (seconds). |
+| `final_start`, `final_end`, `duration` | The boundary-optimized times used for cutting. |
+| `actual_duration` | Length measured on the exported file. |
+| `overall_score` and `score_<component>` | The final 0-100 score and the six components behind it. |
+| `output_filename`, `output_path` | The rendered file. |
+| `export_status`, `error_message` | `processing`, `exported` or `failed`, and why. |
+| `created_at`, `updated_at` | UTC timestamps. |
+
+Show it any time with:
+
+```bash
+python main.py --show-csv
+```
+
+**Windows tip:** Excel locks a CSV it has open. If that happens, rendering carries on and CLIPPER logs a warning that the database was not updated; close the file in Excel and re-run the step to record the clips.
+
+---
+
+## Exporting, resuming and cleanup
+
+`--subtitles` now finishes the job: each clip is rendered into `temp/subtitled/<video>/`, then copied to `output_clips/<video>/` as `01_<title>.mp4` (rank and a Windows-safe title). The copy is verified before anything is deleted.
+
+- **Resume:** run the same command again after a crash or a Ctrl+C. Clips the database marks `exported` whose file still exists are skipped. Clips marked `failed` or left `processing` are rendered again automatically. If you delete an exported file, that clip is rendered again too.
+- **No wasted rendering:** if the clip's final file (`output_clips/<video>/01_<title>.mp4`) already exists, CLIPPER does not render it again, even if the database has no row for it; the database is updated to match and any leftover temp files for it are deleted. Use `--overwrite` to re-render and replace it instead.
+- **Temp cleanup:** as soon as a copy is verified, the temp video and its `.ass` file are deleted (and the temp folder if it is empty) (`paths.cleanup_temp`, on by default; set it to `false` to keep them). The CSV, metadata and `data/` files are never deleted.
+- **Failures:** one failed clip never stops the others; the exit code is 7 if any clip failed.
+- **Metadata:** `--metadata` writes `01_<title>.txt` (title up to 100 characters, description from the AI's reason, hashtags). It uses no AI requests.
 
 ---
 
@@ -735,13 +786,14 @@ The source is organized by responsibility rather than putting the whole workflow
 |---|---|
 | `main.py` | CLI argument parsing, validation of flag combinations, configuration loading, and pipeline orchestration. |
 | `config.py` | Dataclass-based settings, provider presets, environment overrides, and configuration validation. |
-| `pipeline_steps.py` | Coordinates detection, refinement, selection, cutting, vertical rendering, subtitled rendering, and saved-result loading. |
+| `pipeline_steps.py` | Coordinates detection, refinement, selection, cutting, vertical rendering, subtitled rendering, clip-database tracking, and saved-result loading. |
 | `dependency_checker.py` | Checks Python version, packages, FFmpeg/FFprobe, subtitle-filter support, and AI setup. |
 | `logging_setup.py` | Console/file logging, log rotation, and secret-value redaction. |
 | `input/` | Local video loading, URL downloads, metadata probing, transcript parsing, and transcript validation. |
 | `analysis/` | Transcript chunking, AI highlight detection, candidate validation/storage, clip scoring, and selection. |
 | `optimization/` | Clip boundary refinement, duration checks, overlap handling, and refined-result storage. |
 | `processing/` | FFmpeg cutting, vertical formatting, subtitle generation (`subtitle_renderer.py`), encoding, progress display, and processing errors. |
+| `output/` | Export and database: `file_manager.py` (copy to output folder, cleanup, resume check), `metadata_generator.py`,  `csv_manager.py` (crash-safe CSV), `clip_record_builder.py` (clip to row), `render_tracker.py` (status updates during a batch), `csv_report.py` (console table), `output_errors.py`. |
 | `tests/` | Automated tests for core behavior. |
 
 When adding a new feature, try to keep CLI parsing in `main.py`, workflow orchestration in `pipeline_steps.py`, configuration in `config.py`, and the actual implementation in the relevant package. This keeps each module focused and makes the pipeline easier to test.

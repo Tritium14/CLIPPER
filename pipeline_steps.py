@@ -7,6 +7,7 @@ the analysis, optimization, and processing modules.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
@@ -29,6 +30,14 @@ from optimization.optimization_errors import RefinedClipStoreError
 from optimization.overlap_optimizer import resolve_overlaps
 from optimization.refined_clip import RefinedClip
 from optimization.refined_clip_store import load_refined_clips, refined_file_path, save_refined_clips
+from output.csv_manager import ClipDatabase, csv_path_for
+from output.file_manager import (
+    export_clip, export_dir, export_filename, is_already_exported, remove_temp_files,
+)
+from output.metadata_generator import write_metadata
+from output.output_errors import CsvDatabaseError, FileExportError
+from output.csv_report import format_database_table
+from output.render_tracker import RenderTracker
 from processing.processing_errors import VideoCutError
 from processing.output_layout import render_dir
 from processing.progress_display import RenderProgress
@@ -210,11 +219,24 @@ def _render_selected(
     heading: str,
     tag: str,
     render: RenderFunction,
+    render_type: str = "",
+    source_name: str = "",
+    source_url: str = "",
+    export: bool = False,
+    overwrite: bool = False,
+    metadata: bool = False,
 ) -> int:
     """Render each selected clip (or only the one with the given rank) with an ETA line.
 
     A clip that fails is reported and skipped; the others are still rendered. Returns
     0 if every requested clip was rendered, 7 if none could be requested or any failed.
+
+    Each clip is recorded in the CSV clip database (Stage 10): as "processing" before it
+    renders, then "exported" or "failed". A database problem only logs a warning.
+
+    With export=True (Stage 11) each finished clip is copied into the output folder,
+    clips already exported on an earlier run (and still on disk) are skipped unless
+    overwrite is set, and temp files are deleted afterwards if paths.cleanup_temp is on.
     """
     if rank is not None:
         selected = [item for item in selected if item.rank == rank]
@@ -227,20 +249,45 @@ def _render_selected(
 
     results: List[Tuple[ScoredClip, CutResult]] = []
     failures: List[Tuple[ScoredClip, str]] = []
+    skipped: List[Tuple[ScoredClip, str]] = []
     total = len(selected)
+    tracker = RenderTracker(config, folder, source_name, source_url, render_type or tag or "render")
     print(f"\n{heading.capitalize()}: {total} clip(s) into {out_dir}")
     for position, item in enumerate(selected, start=1):
         clip = item.clip
         name = cut_filename("", item.rank, clip.start, clip.end, config.export.container, tag=tag)
         print(f"  [{position}/{total}] rank {item.rank}: {clip.start:.1f}-{clip.end:.1f}s -> {name}")
+        out_path = out_dir / name
+        if export:
+            previous = tracker.lookup(item)
+            existing = None if overwrite else _existing_export(config, item, folder, previous)
+            if existing:
+                # Never spend compute re-rendering a clip whose final file is already there.
+                print(f"      already exported, skipping: {existing}")
+                if not is_already_exported(previous):
+                    tracker.succeeded(item, existing)  # make the database match what is on disk
+                if config.paths.cleanup_temp:
+                    remove_temp_files(out_path)  # leftovers from an earlier run
+                skipped.append((item, str(existing)))
+                continue
+            if previous and previous["export_status"] in ("failed", "processing"):
+                print(f"      retrying an earlier attempt that ended as '{previous['export_status']}'")
         bar = RenderProgress(f"rank {item.rank}")
+        final_path = out_path
+        tracker.started(item, out_path)
         try:
-            results.append((item, render(item, out_dir / name, bar)))
+            result = render(item, out_path, bar)
+            if export:
+                final_path = _export_rendered(config, item, folder, out_path, overwrite, metadata)
+                result = replace(result, path=final_path)
+            results.append((item, result))
             bar.finish(True)
-        except (VideoCutError, ValueError) as exc:  # DurationError is a ValueError
+            tracker.succeeded(item, final_path, result.actual_duration)
+        except (VideoCutError, ValueError, FileExportError) as exc:  # DurationError is a ValueError
             bar.finish(False)
             logger.error("Rank %d failed: %s", item.rank, exc)
             failures.append((item, str(exc)))
+            tracker.failed(item, final_path, str(exc))
 
     print()
     for item, result in results:
@@ -252,8 +299,42 @@ def _render_selected(
         )
     for item, message in failures:
         print(f"  FAILED rank {item.rank}: {message.splitlines()[0]}")
-    print(f"\nFinished {len(results)} of {total} clip(s).")
+    for item, path in skipped:
+        print(f"  skipped rank {item.rank}: already exported {path}")
+    note = f" ({len(skipped)} skipped: already exported)" if skipped else ""
+    print(f"\nFinished {len(results) + len(skipped)} of {total} clip(s){note}.")
+    if tracker.write_failures:
+        print(f"Warning: the clip database {tracker.path} could not be fully updated (see the log).")
+    else:
+        print(f"Clip database updated: {tracker.path}")
     return 0 if not failures else 7
+
+
+def _existing_export(
+    config: AppConfig, item: ScoredClip, folder: str, previous: Optional[dict]
+) -> Optional[Path]:
+    """The final file of this clip if it is already in the output folder, else None.
+
+    Found either through the database (status exported and the file exists, even if it
+    was named differently then) or simply because the file name we would use exists.
+    """
+    if is_already_exported(previous):
+        return Path(previous["output_path"])
+    target = export_dir(config, folder) / export_filename(item.rank, item.clip.title, config.export.container)
+    return target if target.is_file() else None
+
+
+def _export_rendered(
+    config: AppConfig, item: ScoredClip, folder: str, rendered: Path, overwrite: bool, metadata: bool
+) -> Path:
+    """Copy a rendered clip into <output_dir>/<folder>/, optionally write metadata, then clean temp files."""
+    name = export_filename(item.rank, item.clip.title, config.export.container)
+    final = export_clip(rendered, export_dir(config, folder), name, overwrite=overwrite)
+    if metadata:
+        write_metadata(final.with_suffix(".txt"), item)
+    if config.paths.cleanup_temp:
+        remove_temp_files(rendered)
+    return final
 
 
 def run_cutting(
@@ -263,6 +344,8 @@ def run_cutting(
     video_info: VideoInfo,
     folder: str,
     rank: Optional[int] = None,
+    source_name: str = "",
+    source_url: str = "",
 ) -> int:
     """Stage 7: cut selected clips into temp/cuts/<folder>/ (one folder per source video)."""
 
@@ -273,7 +356,8 @@ def run_cutting(
         )
 
     return _render_selected(
-        config, selected, folder, rank, render_dir(config, "cuts", folder), "cut", "", render
+        config, selected, folder, rank, render_dir(config, "cuts", folder), "cut", "", render,
+        render_type="cut", source_name=source_name, source_url=source_url,
     )
 
 
@@ -284,6 +368,8 @@ def run_vertical(
     video_info: VideoInfo,
     folder: str,
     rank: Optional[int] = None,
+    source_name: str = "",
+    source_url: str = "",
 ) -> int:
     """Stage 8: cut and format selected clips into temp/vertical/<folder>/.
 
@@ -297,7 +383,8 @@ def run_vertical(
         )
 
     return _render_selected(
-        config, selected, folder, rank, render_dir(config, "vertical", folder), "format as vertical", "", render
+        config, selected, folder, rank, render_dir(config, "vertical", folder), "format as vertical", "", render,
+        render_type="vertical", source_name=source_name, source_url=source_url,
     )
 
 
@@ -309,11 +396,16 @@ def run_subtitled(
     video_info: VideoInfo,
     folder: str,
     rank: Optional[int] = None,
+    source_name: str = "",
+    source_url: str = "",
+    export: bool = True,
+    overwrite: bool = False,
+    metadata: bool = False,
 ) -> int:
     """Stage 9: cut, format 9:16, and burn in subtitles, all in one encode per clip.
 
-    Clips go to temp/subtitled/<folder>/ (so the plain vertical clips from --vertical are
-    not overwritten). Each clip's generated .ass file is kept right beside its video, with
+    Clips are rendered into temp/subtitled/<folder>/ and then (export=True, the default)
+    copied to <output_dir>/<folder>/ (Stage 11). Each clip's generated .ass file is kept right beside its video, with
     the same name, in that same folder. A clip whose range has no transcript text fails
     with a clear message and the others are still rendered.
     """
@@ -332,4 +424,19 @@ def run_subtitled(
     return _render_selected(
         config, selected, folder, rank, render_dir(config, "subtitled", folder),
         "render with burned-in subtitles", "", render,
+        render_type="subtitled", source_name=source_name, source_url=source_url,
+        export=export, overwrite=overwrite, metadata=metadata,
     )
+
+
+def show_clip_database(config: AppConfig) -> int:
+    """Print the clip database (every clip recorded so far). Returns 0, or 8 if the file cannot be read."""
+    database = ClipDatabase(csv_path_for(config.paths.output_dir_path))
+    try:
+        rows = database.read_rows()
+    except CsvDatabaseError as exc:
+        logger.error("%s", exc)
+        return 8
+    print(f"Clip database: {database.path}")
+    print(format_database_table(rows))
+    return 0

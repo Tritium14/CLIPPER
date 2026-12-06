@@ -17,6 +17,9 @@ Usage:
     python main.py --video "PATH_OR_URL" --vertical            (cut + format 9:16, 1080x1920)
     python main.py --video "PATH_OR_URL" --transcript "transcript.srt" --subtitles
                                                                (cut + format 9:16 + burned-in subtitles)
+    python main.py ... --subtitles --metadata                  (also write title/description files)
+    python main.py ... --subtitles --no-export | --overwrite   (keep in temp / redo exported clips)
+    python main.py --show-csv                                  (show the clip database)
 """
 
 from __future__ import annotations
@@ -51,6 +54,7 @@ from pipeline_steps import (
     run_selection,
     run_subtitled,
     run_vertical,
+    show_clip_database,
 )
 
 logger = logging.getLogger("intelligent_shorts.main")
@@ -104,6 +108,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--rank", type=int, metavar="N", help="With --cut, --vertical or --subtitles: only the selected clip with this rank."
     )
+    parser.add_argument(
+        "--no-export", action="store_true", help="With --subtitles: leave clips in temp/ instead of copying them to the output folder."
+    )
+    parser.add_argument(
+        "--overwrite", action="store_true", help="With --subtitles: re-render clips already exported and replace existing output files."
+    )
+    parser.add_argument(
+        "--metadata", action="store_true", help="With --subtitles: write a title/description/hashtags .txt next to each exported clip."
+    )
+    parser.add_argument(
+        "--show-csv", action="store_true", help="Print the clip database (output folder, clips_database.csv) and exit."
+    )
     parser.add_argument("--verbose", action="store_true", help="Show DEBUG-level log messages on the console.")
     return parser
 
@@ -130,14 +146,21 @@ def _cut_selection(
         code, selected = load_saved_selection(config, folder)
         if code != 0:
             return code
+    source = {"source_name": resolved.source_name, "source_url": resolved.source_url}
     result = 0
     if args.cut:
-        result = run_cutting(config, selected, resolved.path, resolved.info, folder, rank=args.rank)
+        result = run_cutting(config, selected, resolved.path, resolved.info, folder, rank=args.rank, **source)
     if args.vertical:
-        code = run_vertical(config, selected, resolved.path, resolved.info, folder, rank=args.rank)
+        code = run_vertical(config, selected, resolved.path, resolved.info, folder, rank=args.rank, **source)
         result = result or code
     if args.subtitles:
-        code = run_subtitled(config, selected, transcript, resolved.path, resolved.info, folder, rank=args.rank)
+        code = run_subtitled(
+            config, selected, transcript, resolved.path, resolved.info, folder, rank=args.rank,
+            export=not args.no_export,
+            overwrite=args.overwrite or config.paths.overwrite_existing,
+            metadata=args.metadata,
+            **source,
+        )
         result = result or code
     return result
 
@@ -232,6 +255,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.error("--cut, --vertical and --subtitles need --video.")
     if args.subtitles and not args.transcript:
         parser.error("--subtitles needs --transcript (the subtitle text and timing come from it).")
+    if (args.no_export or args.overwrite or args.metadata) and not args.subtitles:
+        parser.error("--no-export, --overwrite and --metadata are only used with --subtitles.")
+    if args.no_export and args.metadata:
+        parser.error("--metadata needs the export step, so it cannot be combined with --no-export.")
     if args.rank is not None and not (args.cut or args.vertical or args.subtitles):
         parser.error("--rank is only used with --cut, --vertical or --subtitles.")
     config_path = Path(args.config)
@@ -263,6 +290,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0 if all_required_ok(results) else 1
     if args.test_ai:
         return run_ai_test(config)
+    if args.show_csv:
+        return show_clip_database(config)
     if args.video or args.transcript:
         return _run_pipeline(args, config)
 

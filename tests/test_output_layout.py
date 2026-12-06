@@ -16,6 +16,8 @@ def _config(tmp_path):
     config = AppConfig()
     config.paths.temp_dir = str(tmp_path / "temp")
     config.paths.data_dir = str(tmp_path / "data")
+    # Stage 10 writes the clip database into output_dir; keep it out of the real project folder.
+    config.paths.output_dir = str(tmp_path / "output")
     return config
 
 
@@ -94,7 +96,7 @@ def test_subtitle_file_is_written_next_to_its_video(tmp_path, monkeypatch):
     class _Transcript:
         segments = []
 
-    code = pipeline_steps.run_subtitled(config, _selected(), _Transcript(), video, _info(video), "dQw4w9WgXcQ")
+    code = pipeline_steps.run_subtitled(config, _selected(), _Transcript(), video, _info(video), "dQw4w9WgXcQ", export=False)
     assert code == 0
     folder = tmp_path / "temp" / "subtitled" / "dQw4w9WgXcQ"
     assert seen[0][0] == folder / "rank01_0100-0160.mp4"
@@ -137,3 +139,11 @@ def test_migration_never_overwrites_newer_files(tmp_path):
     assert migrate_legacy_data(config, "talk", "7") == []
     assert (old_dir / "7" / "candidates.json").read_text(encoding="utf-8") == "new"
     assert (old_dir / "talk_candidates.json").exists()
+
+
+def test_clip_database_is_written_to_the_configured_output_dir(tmp_path, monkeypatch):
+    config = _config(tmp_path)
+    monkeypatch.setattr(pipeline_steps, "cut_clip", _fake_render([]))
+    video = tmp_path / "talk.mp4"
+    assert pipeline_steps.run_cutting(config, _selected(), video, _info(video), "abc") == 0
+    assert (tmp_path / "output" / "clips_database.csv").is_file()
